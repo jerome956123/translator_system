@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { reviewAudio, reviewCost, type ReviewOptions } from '../src/lib/audio-review';
+import { IncompleteReviewError, isIncompleteReview, MAX_REVIEW_OUTPUT_TOKENS, reviewAudio, reviewCost, reviewOutputLimit,
+  type ReviewOptions } from '../src/lib/audio-review';
 import { RecentAudio } from '../src/audio/recent-audio';
 import { UsageTracker } from '../src/lib/usage';
 
@@ -78,8 +79,64 @@ describe('直接原音回聽與額外費用', () => {
     respond(); expect(await reviewAudio(options())).toEqual({ segments: [] });
     respond([{ sourceLanguage: 'en', original: 'Hi', translation: '你好' }]);
     await expect(reviewAudio(options())).rejects.toThrow('語言');
-    respond([], undefined, 'MAX_TOKENS'); await expect(reviewAudio(options())).rejects.toThrow('不完整');
+    respond([], undefined, 'MAX_TOKENS'); await expect(reviewAudio(options())).rejects.toThrow('長度上限（MAX_TOKENS）');
     respond([null]); await expect(reviewAudio(options())).rejects.toThrow();
+  });
+
+  it('回覆不完整時說出 Google 給的實際原因，並歸類為可換請求重試', async () => {
+    const failure = async () => reviewAudio(options()).then(() => undefined, error => error);
+    for (const [reason, text] of [['MAX_TOKENS', '長度上限'], ['RECITATION', '引用既有內容'], ['SAFETY', '安全過濾'],
+      ['PROHIBITED_CONTENT', '安全過濾'], ['MALFORMED_RESPONSE', '格式損壞'], ['OTHER', '中途結束（OTHER）']]) {
+      respond([], undefined, reason); const error = await failure();
+      expect(error).toBeInstanceOf(IncompleteReviewError); expect(error.reason).toBe(reason);
+      expect(error.message).toContain(text); expect(isIncompleteReview(error)).toBe(true);
+    }
+    // 整個請求被擋下時沒有 candidates，原因在 promptFeedback。
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ promptFeedback: { blockReason: 'PROHIBITED_CONTENT' } }))));
+    expect((await failure()).message).toContain('請求被 Google 擋下（PROHIBITED_CONTENT）');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ candidates: [] }))));
+    expect((await failure()).message).toContain('沒有回傳內容');
+    // 不把回應裡的任意文字放進訊息。
+    respond([], undefined, '<b>x</b> not a reason'); expect((await failure()).reason).toBe('EMPTY');
+    // 結束原因正常但 JSON 被截斷：同樣值得換請求重試；語言或格式驗證失敗則不是。
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ candidates: [{
+      content: { parts: [{ text: '{"segments":[{"original":"半句' }] }, finishReason: 'STOP' }] }))));
+    expect(isIncompleteReview(await failure())).toBe(true);
+    respond([{ sourceLanguage: 'en', original: 'Hi', translation: '你好' }]); expect(isIncompleteReview(await failure())).toBe(false);
+    expect(isIncompleteReview(new TypeError('Failed to fetch'))).toBe(false);
+  });
+
+  it('輸出上限隨要輸出的原音長度增加；會思考的模型另外留額度', () => {
+    expect(reviewOutputLimit(12)).toBe(2048); expect(reviewOutputLimit(20)).toBe(2048);
+    // 補翻：兩段併成一段、沒有前段校對，不能只給單段的額度。
+    expect(reviewOutputLimit(40)).toBe(4096); expect(reviewOutputLimit(43)).toBe(6144);
+    expect(reviewOutputLimit(24, { continuity: true })).toBe(4096);
+    expect(reviewOutputLimit(40, { continuity: true })).toBe(4096);
+    expect(reviewOutputLimit(40, { continuity: true, thinking: true })).toBe(6144);
+    expect(reviewOutputLimit(12, { simplified: true })).toBe(4096);
+    expect(reviewOutputLimit(600, { simplified: true, thinking: true })).toBe(MAX_REVIEW_OUTPUT_TOKENS);
+  });
+
+  it('精簡請求不帶先前譯文與上下文、不指定溫度、輸出上限加倍；一般請求不變', async () => {
+    const body = () => JSON.parse(vi.mocked(fetch).mock.calls.at(-1)![1]!.body as string);
+    const o = options(); o.settings = { ...o.settings, context: '上一句的原文', recent: [['青森に行きます', '要去青森']],
+      guidance: { scene: '研究室會議' } };
+    respond(); await reviewAudio(o);
+    expect(body().generationConfig).toMatchObject({ temperature: 0, maxOutputTokens: 2048 });
+    expect(body().contents[0].parts[0].text).toContain('要去青森');
+    expect(body().contents[0].parts[0].text).not.toContain('OUTPUT REPAIR');
+    respond(); await reviewAudio({ ...o, simplified: true });
+    expect(body().generationConfig.maxOutputTokens).toBe(4096);
+    expect(body().generationConfig).not.toHaveProperty('temperature');
+    const text = body().contents[0].parts[0].text;
+    expect(text).not.toContain('要去青森'); expect(text).not.toContain('上一句的原文'); expect(text).not.toContain('RECENT lists');
+    // 使用者自己設定的情境與詞彙照常保留。
+    expect(text).toContain('研究室會議'); expect(text).toContain('青森'); expect(text).toContain('OUTPUT REPAIR');
+    expect(o.settings.recent).toHaveLength(1);
+    // 3.8 Flash 忽略取樣溫度、之後會拒絕：不送；思考算在輸出上限裡，另外留額度。
+    respond(); await reviewAudio({ ...o, settings: { ...o.settings, quality: 'quality' } });
+    expect(body().generationConfig).not.toHaveProperty('temperature');
+    expect(body().generationConfig.maxOutputTokens).toBe(4096);
   });
 
   it('預算不足或事先取消時不送請求、不記帳', async () => {

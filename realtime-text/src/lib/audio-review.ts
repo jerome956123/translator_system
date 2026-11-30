@@ -11,6 +11,34 @@ import { guidanceData, guidanceRules, recentRules } from './guidance';
 export const REVIEW_SECONDS = 12;
 export const REVIEW_OUTPUT_TOKENS = 2048;
 export const CONTINUITY_OUTPUT_TOKENS = 4096;
+/** 會思考的模型，思考也算在輸出上限裡（官方文件）；另外留這麼多給它，不佔用譯文的額度。 */
+export const THINKING_OUTPUT_TOKENS = 2048;
+export const MAX_REVIEW_OUTPUT_TOKENS = 12288;
+/** 一段請求的輸出上限：每 20 秒要輸出的原音給 2048，補翻（兩段併成一段）不再只有單段的額度。 */
+export function reviewOutputLimit(seconds: number, options: { continuity?: boolean; thinking?: boolean; simplified?: boolean } = {}) {
+  const base = Math.max(options.continuity ? CONTINUITY_OUTPUT_TOKENS : REVIEW_OUTPUT_TOKENS,
+    Math.ceil(Math.max(0, seconds) / 20) * REVIEW_OUTPUT_TOKENS);
+  return Math.min(MAX_REVIEW_OUTPUT_TOKENS, base * (options.simplified ? 2 : 1) + (options.thinking ? THINKING_OUTPUT_TOKENS : 0));
+}
+
+const REASONS: Record<string, string> = {
+  MAX_TOKENS: '回覆超過長度上限', RECITATION: '回覆被判定為引用既有內容而中止', MALFORMED_RESPONSE: '回覆格式損壞',
+  SAFETY: '內容被 Google 的安全過濾擋下', PROHIBITED_CONTENT: '內容被 Google 的安全過濾擋下',
+  BLOCKLIST: '內容被 Google 的安全過濾擋下', SPII: '內容被 Google 的安全過濾擋下',
+  EMPTY: 'Google 沒有回傳內容',
+};
+/** Google 有回應，但不是一份完整的結果（結束原因不是 STOP、沒有內容，或 JSON 壞掉）。同樣的請求再送一次多半得到同樣的結果。 */
+export class IncompleteReviewError extends Error {
+  readonly reason: string;
+  constructor(reason: unknown, blocked = false) {
+    const code = typeof reason === 'string' && /^[A-Z_]{1,40}$/.test(reason) ? reason : 'EMPTY';
+    super(`原音翻譯${blocked ? '請求被 Google 擋下' : REASONS[code] ?? '回覆中途結束'}（${code}）`);
+    this.name = 'IncompleteReviewError'; this.reason = code;
+  }
+}
+/** 值得換一種請求再試的失敗：回覆不完整，或內容不是合法的 JSON。 */
+export const isIncompleteReview = (error: unknown) => error instanceof IncompleteReviewError || error instanceof SyntaxError;
+
 export interface ReviewInput {
   audio: AudioSnapshot;
   startSeconds: number;
@@ -29,6 +57,8 @@ export interface ReviewUsage {
 }
 export interface ReviewOptions extends ReviewInput {
   languageRetry?: boolean;
+  /** 上一次回覆不完整後的精簡請求：不帶先前譯文與上下文、不指定取樣溫度、輸出上限加倍。 */
+  simplified?: boolean;
   settings: SessionSettings;
   signal: AbortSignal;
   beforeRequest: (usage: ReviewUsage) => boolean;
@@ -81,10 +111,15 @@ export async function reviewAudio(options: ReviewOptions): Promise<ReviewResult>
   if (options.previous && (Math.abs(options.previous.endSeconds - options.startSeconds) > 1 / 16000
     || options.audio.startSeconds > options.previous.startSeconds || options.audio.endSeconds < options.endSeconds))
     throw new Error('前後段原音範圍不完整，無法進行銜接校對。');
-  const prompt = reviewPrompt(options, options.settings) + (options.languageRetry
-    ? '\nLANGUAGE REPAIR: The previous output used the wrong language. Re-listen to this original audio, independently identify each sourceLanguage, and return the opposite targetLanguage. Ensure translation is in the stated target language; do not echo the original.' : '');
+  // 精簡請求拿掉先前的原文與譯文：那些文字若帶著重複或被擋下的內容，會讓每一次請求都卡在同一個地方。
+  const settings: SessionSettings = options.simplified ? { ...options.settings, recent: undefined, context: undefined } : options.settings;
+  const prompt = reviewPrompt(options, settings) + (options.languageRetry
+    ? '\nLANGUAGE REPAIR: The previous output used the wrong language. Re-listen to this original audio, independently identify each sourceLanguage, and return the opposite targetLanguage. Ensure translation is in the stated target language; do not echo the original.' : '')
+    + (options.simplified ? '\nOUTPUT REPAIR: An earlier attempt at this clip did not finish. Write each spoken phrase exactly once, as many times as it was actually said and no more; never continue a repetition beyond the audio. Keep the output as short as the speech requires.' : '');
   const expectedAudioTokens = Math.ceil(options.audio.durationSeconds * 32);
-  const outputLimit = options.previous ? CONTINUITY_OUTPUT_TOKENS : REVIEW_OUTPUT_TOKENS;
+  const engine = QUALITY_MODELS[options.settings.quality ?? 'economy'];
+  const outputLimit = reviewOutputLimit(options.endSeconds - (options.previous?.startSeconds ?? options.startSeconds),
+    { continuity: Boolean(options.previous), thinking: engine.thinkingLevel !== 'minimal', simplified: options.simplified });
   // Reserve the output cap before sending. Failed/aborted requests remain conservatively counted.
   let usage: ReviewUsage = { inputTokens: prompt.length + expectedAudioTokens, audioTokens: expectedAudioTokens,
     outputTokens: outputLimit, estimated: true };
@@ -104,13 +139,14 @@ export async function reviewAudio(options: ReviewOptions): Promise<ReviewResult>
     sourceLanguage: { type: 'string', enum: languages }, original: { type: 'string' }, translation: { type: 'string' },
     targetLanguage: { type: 'string', enum: options.settings.pair ? languages : [options.settings.direction.slice(3)] },
   }, required: fields, propertyOrdering: fields, additionalProperties: false } };
-  const engine = QUALITY_MODELS[options.settings.quality ?? 'economy'];
   const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${engine.model}:generateContent`, {
     method: 'POST', signal: options.signal,
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': options.settings.apiKey },
     body: JSON.stringify({
       contents: [{ role: 'user', parts: [{ text: prompt }, { inlineData: { mimeType: 'audio/wav', data: btoa(binary) } }] }],
-      generationConfig: { temperature: 0, maxOutputTokens: outputLimit, thinkingConfig: { thinkingLevel: engine.thinkingLevel },
+      // 精簡請求不指定溫度：官方對重複輸出的建議是回到預設取樣，溫度 0 會讓同一個請求每次卡在同一處。
+      generationConfig: { ...(options.simplified || engine.temperature === undefined ? {} : { temperature: engine.temperature }),
+        maxOutputTokens: outputLimit, thinkingConfig: { thinkingLevel: engine.thinkingLevel },
         responseMimeType: 'application/json', responseJsonSchema: {
           type: 'object', properties: { segments: segmentSchema,
             ...(options.previous ? { previousSegments: segmentSchema } : {}) },
@@ -135,7 +171,8 @@ export async function reviewAudio(options: ReviewOptions): Promise<ReviewResult>
     options.onUsage(usage);
   }
   const candidate = data.candidates?.[0];
-  if (candidate?.finishReason !== 'STOP') throw new Error('原音翻譯回覆不完整，這段尚未完成。');
+  if (!candidate) throw new IncompleteReviewError(data.promptFeedback?.blockReason, Boolean(data.promptFeedback?.blockReason));
+  if (candidate.finishReason !== 'STOP') throw new IncompleteReviewError(candidate.finishReason);
   const text = (candidate.content?.parts ?? []).filter((part: { thought?: boolean }) => !part.thought)
     .map((part: { text?: string }) => part.text ?? '').join('');
   const result = JSON.parse(text);

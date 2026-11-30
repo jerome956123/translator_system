@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PrecisionReviewer } from '../src/lib/precision-review';
-import type { reviewAudio } from '../src/lib/audio-review';
+import { IncompleteReviewError, type reviewAudio } from '../src/lib/audio-review';
 import type { ServerMessage } from '../shared/protocol';
 import { TranslationLanguageError } from '../src/lib/translation-language';
 import { AudioRequestError } from '../src/lib/api-error';
@@ -115,6 +115,58 @@ describe('回聽不受 VAD／即時文字影響', () => {
     expect(h.query.mock.calls[2][0].previous).toBeUndefined();
     h.reviewer.append(pcm(20, 900)); await settle();
     expect(h.query.mock.calls[3][0].previous).toMatchObject({ startSeconds: 40, endSeconds: 60 });
+    h.reviewer.close();
+  });
+  it('回覆不完整時不原樣重送：改用精簡請求只翻這一段，成功就沒有缺口，前段保留原樣', async () => {
+    let calls = 0;
+    const h = harness(async options => {
+      calls++;
+      if (calls === 2) throw new IncompleteReviewError('MAX_TOKENS');
+      return { segments: [{ direction: 'zh-ja', original: `第 ${calls} 次`, translation: '結果' }],
+        ...(options.previous ? { previousSegments: options.previous.segments } : {}) };
+    }, true);
+    h.reviewer.append(pcm(23, 900)); await settle();
+    h.reviewer.append(pcm(20, 900)); await settle();
+    expect(h.query).toHaveBeenCalledTimes(3);
+    const [, failed, retry] = h.query.mock.calls.map(call => call[0]);
+    expect(failed.previous).toMatchObject({ startSeconds: 0, endSeconds: 20 }); expect(failed.simplified).toBe(false);
+    expect(retry).toMatchObject({ simplified: true, startSeconds: 20, endSeconds: 40 });
+    expect(retry.previous).toBeUndefined(); expect(retry.audio).toBe(failed.audio);
+    const results = h.events.flatMap(event => event.type === 'precision-result' ? [event.window] : []);
+    expect(results.map(window => [window.startSeconds, window.endSeconds, window.revision])).toEqual([[0, 20, 1], [20, 40, 1]]);
+    expect(gaps(h.events)).toEqual([]); expect(errored(h.events)).toBe(false);
+    expect(h.events.some(event => event.type === 'precision-status' && event.message.includes('MAX_TOKENS') && event.message.includes('精簡請求'))).toBe(true);
+    // 兩次請求各自記帳。
+    expect(new Set(h.query.mock.calls.slice(1).map(call => call[0].signal)).size).toBe(2);
+    // 下一段照常以精簡請求的結果做銜接校對。
+    h.reviewer.append(pcm(20, 900)); await settle();
+    expect(h.query.mock.calls[3][0]).toMatchObject({ simplified: false, previous: { startSeconds: 20, endSeconds: 40 } });
+    h.reviewer.close();
+  });
+  it('精簡請求也不完整就放棄這段（每段最多兩次請求），連續三段才停止，並說明實際原因', async () => {
+    const h = harness(async () => { throw new IncompleteReviewError('RECITATION'); }, true);
+    h.reviewer.append(pcm(23, 900)); await settle();
+    expect(h.query).toHaveBeenCalledTimes(2); expect(errored(h.events)).toBe(false);
+    h.reviewer.append(pcm(20, 900)); await settle();
+    h.reviewer.append(pcm(20, 900)); await settle();
+    expect(h.query).toHaveBeenCalledTimes(6);
+    const stopped = h.events.find(event => event.type === 'precision-status' && event.state === 'error');
+    expect(stopped).toMatchObject({ message: expect.stringContaining('連續 3 段原音翻譯失敗（原音翻譯回覆被判定為引用既有內容而中止（RECITATION））') });
+    h.reviewer.close();
+  });
+  it('JSON 被截斷也改用精簡請求；逾時與網路問題仍照原本的方式重試', async () => {
+    vi.useFakeTimers(); let calls = 0;
+    const h = harness(async () => {
+      if (!calls++) throw new SyntaxError('Unexpected end of JSON input');
+      if (calls === 2) throw new TypeError('Failed to fetch');
+      return { segments: [{ direction: 'zh-ja', original: '恢復', translation: '復旧' }] };
+    });
+    h.reviewer.append(pcm(13)); await vi.advanceTimersByTimeAsync(0);
+    expect(h.query).toHaveBeenCalledTimes(2); expect(h.query.mock.calls[1][0].simplified).toBe(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(h.query).toHaveBeenCalledTimes(3); expect(h.query.mock.calls[2][0].simplified).toBe(true);
+    expect(h.events.filter(event => event.type === 'precision-result')).toHaveLength(1);
+    expect(gaps(h.events)).toEqual([]);
     h.reviewer.close();
   });
   it('停止時最後一段失敗：沒有下一段可補翻，標示缺口後正常收尾', async () => {

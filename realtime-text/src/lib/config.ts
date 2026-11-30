@@ -11,8 +11,10 @@ export type Prices = typeof PRICES;
 export type Quality = 'economy' | 'quality';
 export const isQuality = (value: unknown): value is Quality => value === 'economy' || value === 'quality';
 // 2026-11-11 查閱官方模型與價格頁。gemini-3.8-flash 不支援 thinkingLevel: minimal（會回錯誤），最低為 low。
-export const QUALITY_MODELS: Record<Quality, { model: string; thinkingLevel: 'minimal' | 'low'; label: string }> = {
-  economy: { model: MODELS.translation, thinkingLevel: 'minimal', label: '標準（Flash-Lite，最省費用）' },
+// 2026-11-30 查閱官方疑難排解頁：Gemini 3.6 以後的模型忽略 temperature，之後的版本會改成回 400，所以 3.8 Flash 不送；
+// 較早的 3.x 模型仍接受，原音回聽用 0 讓同一段聲音每次得到相同的文字。
+export const QUALITY_MODELS: Record<Quality, { model: string; thinkingLevel: 'minimal' | 'low'; temperature?: number; label: string }> = {
+  economy: { model: MODELS.translation, thinkingLevel: 'minimal', temperature: 0, label: '標準（Flash-Lite，最省費用）' },
   quality: { model: 'gemini-3.8-flash', thinkingLevel: 'low', label: '高品質（3.8 Flash，費用約 3 倍）' },
 };
 // 官方公告 gemini-3.8-flash 自 2027-01-01 起輸入與輸出價格加倍；價格頁沒有另列音訊輸入價，以同一輸入價估算。

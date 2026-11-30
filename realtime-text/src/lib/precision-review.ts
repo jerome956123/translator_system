@@ -1,6 +1,6 @@
 import type { PrecisionWindow, ServerMessage } from '../../shared/protocol';
 import { RecentAudio, type AudioSnapshot } from '../audio/recent-audio';
-import { reviewAudio, REVIEW_SECONDS, type ReviewInput, type ReviewUsage } from './audio-review';
+import { isIncompleteReview, reviewAudio, REVIEW_SECONDS, type ReviewInput, type ReviewUsage } from './audio-review';
 import { PACES, readableError, redactKey } from './config';
 import type { SessionSettings } from './types';
 import { TranslationLanguageError } from './translation-language';
@@ -146,7 +146,7 @@ export class PrecisionReviewer {
       const previous = this.sentenceAware && !recovering && this.previousWindow
         && Math.abs(this.previousWindow.endSeconds - startSeconds) <= EPSILON
         && queued.audio.startSeconds <= this.previousWindow.startSeconds + EPSILON ? this.previousWindow : undefined;
-      const input: ReviewInput = { audio: queued.audio, startSeconds, endSeconds: queued.endSeconds,
+      let input: ReviewInput = { audio: queued.audio, startSeconds, endSeconds: queued.endSeconds,
         ...(previous ? { previous } : {}) };
       this.current = { startSeconds, endSeconds: queued.endSeconds };
       const id = crypto.randomUUID();
@@ -156,7 +156,7 @@ export class PrecisionReviewer {
       let denied = false;
       try {
         let result: Awaited<ReturnType<typeof reviewAudio>> = { segments: [] };
-        let attempt = 0, languageRetried = false, transientRetries = 0;
+        let attempt = 0, languageRetried = false, transientRetries = 0, simplified = false;
         while (true) {
           const attemptId = attempt ? `${id}-retry-${attempt}` : id;
           // 每次嘗試有自己的期限；停止／關閉時由整段的 controller 一併取消。
@@ -166,7 +166,7 @@ export class PrecisionReviewer {
           const timeout = setTimeout(() => attemptController.abort(new Error('Google 超過 20 秒沒有回覆')), ATTEMPT_TIMEOUT_MS);
           try {
             controller.signal.throwIfAborted();
-            result = await this.request({ ...input, settings: this.settings, signal: attemptController.signal, languageRetry: languageRetried,
+            result = await this.request({ ...input, settings: this.settings, signal: attemptController.signal, languageRetry: languageRetried, simplified,
               beforeRequest: usage => {
                 const allowed = !this.closed && !this.failed && this.callbacks.beforeRequest(usage);
                 if (!allowed) denied = true;
@@ -181,6 +181,12 @@ export class PrecisionReviewer {
             if (error instanceof TranslationLanguageError && !languageRetried) {
               languageRetried = true; attempt++;
               this.status('working', '譯文語言不符，正在重新翻譯這段原音…');
+            } else if (!timedOut && isIncompleteReview(error) && !simplified) {
+              // 回覆不完整時原樣重送沒有用：改成只翻這一段，不做前段校對、不帶先前的譯文。
+              // 前段保留已顯示的版本；下一段仍會以這次的結果做銜接校對。
+              simplified = true; attempt++;
+              input = { audio: input.audio, startSeconds: input.startSeconds, endSeconds: input.endSeconds };
+              this.status('working', `${shortAudioReason(error)}。已保留這段原音，正在改用精簡請求重試；收音持續中。`);
             } else if ((timedOut || isTransientAudioError(error)) && transientRetries < RETRY_DELAYS_MS.length) {
               const delay = RETRY_DELAYS_MS[transientRetries++]; attempt++;
               const reason = timedOut ? 'Google 超過 20 秒沒有回覆' : shortAudioReason(error);
