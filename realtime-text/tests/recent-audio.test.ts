@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { RecentAudio } from '../src/audio/recent-audio';
+import { RecentAudio, trimSnapshot } from '../src/audio/recent-audio';
 const pcm = (samples: number[]) => new Int16Array(samples).buffer;
 const samples = (wav: ArrayBuffer) => Array.from(new Int16Array(wav.slice(44)));
 
@@ -44,6 +44,21 @@ describe('有界的本機原音暫存', () => {
     audio.append(pcm([4,5,6,7,8,9,10,11])); audio.clear();
     expect(samples(saved.wav)).toEqual([1,2,3]); expect(audio.durationSeconds).toBe(0);
     expect(audio.snapshot()).toBeUndefined(); audio.append(pcm([7])); expect(audio.snapshot()!.startSeconds).toBe(0);
+  });
+  it('裁切已擷取的片段：只留指定範圍，標頭長度跟著更新，原片段不變', () => {
+    const audio = new RecentAudio(4, 4); audio.append(pcm([1,2,3,4,5,6,7,8,9,10,11,12]));
+    const clip = audio.snapshot(0, 3)!;
+    const middle = trimSnapshot(clip, 1, 2, 4);
+    expect(middle).toMatchObject({ startSeconds: 1, endSeconds: 2, durationSeconds: 1 });
+    expect(samples(middle.wav)).toEqual([5,6,7,8]);
+    const view = new DataView(middle.wav);
+    expect(view.getUint32(40, true)).toBe(8); expect(view.getUint32(4, true)).toBe(44); expect(view.getUint32(24, true)).toBe(4);
+    expect(samples(trimSnapshot(clip, 2, undefined, 4).wav)).toEqual([9,10,11,12]);
+    expect(samples(trimSnapshot(clip, -5, 1, 4).wav)).toEqual([1,2,3,4]);
+    expect(samples(clip.wav)).toHaveLength(12);
+    // 範圍涵蓋整段、或裁完沒有內容時，回傳原本的片段。
+    expect(trimSnapshot(clip, 0, 3, 4)).toBe(clip); expect(trimSnapshot(clip, -1, 9, 4)).toBe(clip);
+    expect(trimSnapshot(clip, 3, 5, 4)).toBe(clip); expect(trimSnapshot(clip, 2, 1, 4)).toBe(clip);
   });
   it('空區塊不產生空音檔，不完整樣本與無效設定明確拒絕', () => {
     const audio = new RecentAudio(); audio.append(new ArrayBuffer(0)); expect(audio.snapshot()).toBeUndefined();

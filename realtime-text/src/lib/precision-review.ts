@@ -1,6 +1,6 @@
 import type { PrecisionWindow, ServerMessage } from '../../shared/protocol';
-import { RecentAudio, type AudioSnapshot } from '../audio/recent-audio';
-import { isIncompleteReview, reviewAudio, REVIEW_SECONDS, type ReviewInput, type ReviewUsage } from './audio-review';
+import { RecentAudio, trimSnapshot, type AudioSnapshot } from '../audio/recent-audio';
+import { IncompleteReviewError, isIncompleteReview, reviewAudio, REVIEW_SECONDS, type ReviewInput, type ReviewUsage } from './audio-review';
 import { PACES, readableError, redactKey } from './config';
 import type { SessionSettings } from './types';
 import { TranslationLanguageError } from './translation-language';
@@ -14,6 +14,9 @@ export const ATTEMPT_TIMEOUT_MS = 20000;
 export const RETRY_DELAYS_MS = [1000, 3000];
 /** 連續這麼多段都失敗才停止整場，避免對壞掉的服務無限送請求。 */
 export const MAX_CONSECUTIVE_FAILURES = 3;
+/** Google 拒絕處理某一段聲音是內容造成的，不是服務壞掉：容忍較長的一段（例如一首歌），連續這麼多段才停止。 */
+export const MAX_CONSECUTIVE_BLOCKED = 10;
+const isBlocked = (error: unknown): error is IncompleteReviewError => error instanceof IncompleteReviewError && error.blocked;
 const MAX_QUEUE = 3;
 /** 視為「沒有訊號」的最大振幅（16-bit）。只涵蓋數位靜音與硬體抖動，不是音量門檻。 */
 const SILENCE_PEAK = 2;
@@ -41,6 +44,8 @@ export class PrecisionReviewer {
   private carry?: Carry;
   private current?: Interval;
   private failures = 0;
+  /** 上一段被 Google 拒絕處理的原因。下一段不再附上那段聲音當前文，否則會跟著被擋下。 */
+  private blocked?: string;
 
   constructor(private sessionId: string, private settings: SessionSettings, private callbacks: {
     emit: (event: ServerMessage) => void;
@@ -146,8 +151,9 @@ export class PrecisionReviewer {
       const previous = this.sentenceAware && !recovering && this.previousWindow
         && Math.abs(this.previousWindow.endSeconds - startSeconds) <= EPSILON
         && queued.audio.startSeconds <= this.previousWindow.startSeconds + EPSILON ? this.previousWindow : undefined;
-      let input: ReviewInput = { audio: queued.audio, startSeconds, endSeconds: queued.endSeconds,
-        ...(previous ? { previous } : {}) };
+      const afterBlocked = Boolean(this.blocked); this.blocked = undefined;
+      let input: ReviewInput = { audio: afterBlocked && !previous ? trimSnapshot(queued.audio, startSeconds) : queued.audio,
+        startSeconds, endSeconds: queued.endSeconds, ...(previous ? { previous } : {}) };
       this.current = { startSeconds, endSeconds: queued.endSeconds };
       const id = crypto.randomUUID();
       const controller = new AbortController(); this.controller = controller;
@@ -156,7 +162,7 @@ export class PrecisionReviewer {
       let denied = false;
       try {
         let result: Awaited<ReturnType<typeof reviewAudio>> = { segments: [] };
-        let attempt = 0, languageRetried = false, transientRetries = 0, simplified = false;
+        let attempt = 0, languageRetried = false, transientRetries = 0, simplified = false, isolated = false;
         while (true) {
           const attemptId = attempt ? `${id}-retry-${attempt}` : id;
           // 每次嘗試有自己的期限；停止／關閉時由整段的 controller 一併取消。
@@ -166,7 +172,7 @@ export class PrecisionReviewer {
           const timeout = setTimeout(() => attemptController.abort(new Error('Google 超過 20 秒沒有回覆')), ATTEMPT_TIMEOUT_MS);
           try {
             controller.signal.throwIfAborted();
-            result = await this.request({ ...input, settings: this.settings, signal: attemptController.signal, languageRetry: languageRetried, simplified,
+            result = await this.request({ ...input, settings: this.settings, signal: attemptController.signal, languageRetry: languageRetried, simplified, isolated,
               beforeRequest: usage => {
                 const allowed = !this.closed && !this.failed && this.callbacks.beforeRequest(usage);
                 if (!allowed) denied = true;
@@ -181,6 +187,18 @@ export class PrecisionReviewer {
             if (error instanceof TranslationLanguageError && !languageRetried) {
               languageRetried = true; attempt++;
               this.status('working', '譯文語言不符，正在重新翻譯這段原音…');
+            } else if (!timedOut && isBlocked(error) && !isolated) {
+              // Google 在產生內容之前就拒絕了這次請求：問題在送出去的聲音或文字。
+              // 只送這一段自己的聲音再試一次：不附前一段的聲音與後文，也不帶任何先前的文字。
+              // 這樣只有真正被拒絕的那一段會留下缺口，前後相鄰的段落不會因為附帶了它而一起失敗。
+              isolated = true; simplified = true; attempt++;
+              const reason = shortAudioReason(error);
+              // 這次本來要連上一段一起補翻：上一段沒有機會了，留下缺口。
+              if (input.startSeconds < queued.startSeconds - EPSILON)
+                this.gap({ startSeconds: input.startSeconds, endSeconds: queued.startSeconds }, reason);
+              input = { audio: trimSnapshot(input.audio, queued.startSeconds, queued.endSeconds), startSeconds: queued.startSeconds, endSeconds: queued.endSeconds };
+              this.current = { startSeconds: queued.startSeconds, endSeconds: queued.endSeconds };
+              this.status('working', `${reason}。已保留這段原音，正在只送這一段的聲音重試；收音持續中。`);
             } else if (!timedOut && isIncompleteReview(error) && !simplified) {
               // 回覆不完整時原樣重送沒有用：改成只翻這一段，不做前段校對、不帶先前的譯文。
               // 前段保留已顯示的版本；下一段仍會以這次的結果做銜接校對。
@@ -212,25 +230,29 @@ export class PrecisionReviewer {
         // 預算用完、金鑰、權限、模型設定：重試或跳過都沒有意義，需要使用者處理。
         else if (denied || (error instanceof AudioRequestError && !error.retryable))
           this.error(redactKey(readableError(error), this.settings.apiKey));
-        else this.segmentFailed(queued, input, redactKey(shortAudioReason(error), this.settings.apiKey));
+        else this.segmentFailed(queued, input, redactKey(shortAudioReason(error), this.settings.apiKey), isBlocked(error));
       } finally { this.current = undefined; if (this.controller === controller) this.controller = undefined; }
     }
     if (this.failed || this.closed) return;
     if (this.finishing) this.status('stopped', '本場回聽完成。');
     else if (this.carry) this.status('waiting', `上一段暫時無法翻譯（${this.carry.reason}）。收音持續中，下一段會一併補翻。`);
+    else if (this.blocked) this.status('waiting', `Google 拒絕處理上一段聲音（${this.blocked}），已標示為未翻譯。收音持續中，下一段照常翻譯。`);
     else this.status('waiting', this.sentenceAware
       ? '持續收音中；優先等自然停頓再翻譯，下一段會連同前段原音校對銜接。'
       : '持續保留原音；每約 12 秒回聽一次，不用等待辨識到句子。');
   }
 
   /** 這一段放棄，但整場繼續：下一段會帶著它的原音再試一次。 */
-  private segmentFailed(queued: Interval, input: Interval, reason: string) {
+  private segmentFailed(queued: Interval, input: Interval, reason: string, blocked = false) {
     // 這次已經是補翻（上一段＋這一段）仍失敗：更早的那段沒有機會了，留下缺口。
     if (input.startSeconds < queued.startSeconds - EPSILON)
       this.gap({ startSeconds: input.startSeconds, endSeconds: queued.startSeconds }, reason);
     this.current = undefined;
-    this.carry = { startSeconds: queued.startSeconds, endSeconds: queued.endSeconds, reason };
-    if (++this.failures >= MAX_CONSECUTIVE_FAILURES) this.error(`連續 ${MAX_CONSECUTIVE_FAILURES} 段原音翻譯失敗（${reason}），已停止收音。`);
+    // 被 Google 拒絕處理的聲音不交給下一段補翻：帶著它，下一段也會被擋下。直接留下缺口。
+    if (blocked) { this.gap(queued, reason); this.blocked = reason; }
+    else this.carry = { startSeconds: queued.startSeconds, endSeconds: queued.endSeconds, reason };
+    const limit = blocked ? MAX_CONSECUTIVE_BLOCKED : MAX_CONSECUTIVE_FAILURES;
+    if (++this.failures >= limit) this.error(`連續 ${this.failures} 段原音翻譯失敗（${reason}），已停止收音。`);
   }
 
   /** 尚未完成翻譯的整段範圍：補翻中的、進行中的、排隊中的，以及還沒切段的尾巴。 */

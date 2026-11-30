@@ -5,6 +5,23 @@ export interface AudioSnapshot {
   endSeconds: number;
 }
 
+/** 只留 [fromSeconds, toSeconds) 的部分（同一份 PCM16 單聲道 WAV）。不需要裁切時回傳原本的物件。 */
+export function trimSnapshot(audio: AudioSnapshot, fromSeconds: number, toSeconds = audio.endSeconds, sampleRate = 16000): AudioSnapshot {
+  const total = audio.wav.byteLength - 44;
+  const skip = Math.max(0, Math.round((fromSeconds - audio.startSeconds) * sampleRate) * 2);
+  const end = Math.min(total, Math.round((toSeconds - audio.startSeconds) * sampleRate) * 2);
+  const length = end - skip;
+  if (length <= 0 || (!skip && end === total)) return audio;
+  const wav = new ArrayBuffer(44 + length);
+  const bytes = new Uint8Array(wav);
+  bytes.set(new Uint8Array(audio.wav, 0, 44));
+  bytes.set(new Uint8Array(audio.wav, 44 + skip, length), 44);
+  const view = new DataView(wav);
+  view.setUint32(4, 36 + length, true); view.setUint32(40, length, true);
+  return { wav, durationSeconds: length / (sampleRate * 2),
+    startSeconds: audio.startSeconds + skip / (sampleRate * 2), endSeconds: audio.startSeconds + end / (sampleRate * 2) };
+}
+
 /** A bounded recent interval of the same PCM16 mono audio (30 seconds by default).
  * Stored only in this page's memory; no second recording device or AI request.
  */

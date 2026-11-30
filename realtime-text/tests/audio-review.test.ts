@@ -93,7 +93,8 @@ describe('直接原音回聽與額外費用', () => {
     }
     // 整個請求被擋下時沒有 candidates，原因在 promptFeedback。
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ promptFeedback: { blockReason: 'PROHIBITED_CONTENT' } }))));
-    expect((await failure()).message).toContain('請求被 Google 擋下（PROHIBITED_CONTENT）');
+    expect(await failure()).toMatchObject({ blocked: true, message: expect.stringContaining('請求被 Google 擋下（PROHIBITED_CONTENT）') });
+    respond([], undefined, 'SAFETY'); expect((await failure()).blocked).toBe(false);
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ candidates: [] }))));
     expect((await failure()).message).toContain('沒有回傳內容');
     // 不把回應裡的任意文字放進訊息。
@@ -133,6 +134,13 @@ describe('直接原音回聽與額外費用', () => {
     // 使用者自己設定的情境與詞彙照常保留。
     expect(text).toContain('研究室會議'); expect(text).toContain('青森'); expect(text).toContain('OUTPUT REPAIR');
     expect(o.settings.recent).toHaveLength(1);
+    // 被擋下後的重試連講者最近說的話也不帶（那是先前內容的文字）；一般的精簡請求仍保留，標籤才接得上。
+    const labelled = { ...o.settings, speakers: true, speakerNotes: { A: 'ja: 先ほどの話' } };
+    respond(); await reviewAudio({ ...o, settings: labelled, simplified: true });
+    expect(body().contents[0].parts[0].text).toContain('先ほどの話');
+    respond(); await reviewAudio({ ...o, settings: labelled, simplified: true, isolated: true });
+    expect(body().contents[0].parts[0].text).not.toContain('先ほどの話');
+    expect(body().contents[0].parts[0].text).toContain('SPEAKERS:');
     // 3.8 Flash 忽略取樣溫度、之後會拒絕：不送；思考算在輸出上限裡，另外留額度。
     respond(); await reviewAudio({ ...o, settings: { ...o.settings, quality: 'quality' } });
     expect(body().generationConfig).not.toHaveProperty('temperature');

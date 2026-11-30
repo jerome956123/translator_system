@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PrecisionReviewer } from '../src/lib/precision-review';
+import { MAX_CONSECUTIVE_BLOCKED, PrecisionReviewer } from '../src/lib/precision-review';
 import { IncompleteReviewError, type reviewAudio } from '../src/lib/audio-review';
 import type { ServerMessage } from '../shared/protocol';
 import { TranslationLanguageError } from '../src/lib/translation-language';
@@ -152,6 +152,87 @@ describe('回聽不受 VAD／即時文字影響', () => {
     expect(h.query).toHaveBeenCalledTimes(6);
     const stopped = h.events.find(event => event.type === 'precision-status' && event.state === 'error');
     expect(stopped).toMatchObject({ message: expect.stringContaining('連續 3 段原音翻譯失敗（原音翻譯回覆被判定為引用既有內容而中止（RECITATION））') });
+    h.reviewer.close();
+  });
+  it('請求被 Google 擋下：只送這一段自己的聲音重試，不附前一段的聲音與任何先前的文字', async () => {
+    let calls = 0;
+    const h = harness(async options => {
+      calls++;
+      if (calls === 2) throw new IncompleteReviewError('OTHER', true);
+      return { segments: [{ direction: 'zh-ja', original: `第 ${calls} 次`, translation: '結果' }],
+        ...(options.previous ? { previousSegments: options.previous.segments } : {}) };
+    }, true);
+    h.reviewer.append(pcm(23, 900)); await settle();
+    h.reviewer.append(pcm(20, 900)); await settle();
+    expect(h.query).toHaveBeenCalledTimes(3);
+    const [, blocked, retry] = h.query.mock.calls.map(call => call[0]);
+    expect(blocked).toMatchObject({ isolated: false, audio: { startSeconds: 0, endSeconds: 43 }, previous: { startSeconds: 0 } });
+    expect(retry).toMatchObject({ isolated: true, simplified: true, startSeconds: 20, endSeconds: 40,
+      audio: { startSeconds: 20, endSeconds: 40, durationSeconds: 20 } });
+    expect(retry.previous).toBeUndefined();
+    // 裁切後仍是合法的 WAV：標頭長度與資料長度一致，內容是原本的那一段。
+    const view = new DataView(retry.audio.wav);
+    expect(retry.audio.wav.byteLength).toBe(44 + 20 * 32000); expect(view.getUint32(40, true)).toBe(20 * 32000);
+    expect(view.getUint32(4, true)).toBe(36 + 20 * 32000); expect(view.getInt16(44, true)).toBe(900);
+    expect(new TextDecoder().decode(new Uint8Array(retry.audio.wav, 0, 4))).toBe('RIFF');
+    expect(h.events.filter(event => event.type === 'precision-result')).toHaveLength(2);
+    expect(gaps(h.events)).toEqual([]); expect(errored(h.events)).toBe(false);
+    h.reviewer.close();
+  });
+  it('只送這一段仍被擋下：直接留下缺口、不交給下一段補翻，下一段也不附那段聲音，所以不會連帶失敗', async () => {
+    let calls = 0;
+    const h = harness(async options => {
+      calls++;
+      // 20–40 秒這段的聲音會被擋下：只要請求的聲音涵蓋它就失敗。
+      if (options.audio.startSeconds < 40 && options.audio.endSeconds > 20) throw new IncompleteReviewError('OTHER', true);
+      return { segments: [{ direction: 'zh-ja', original: `第 ${calls} 次`, translation: '結果' }],
+        ...(options.previous ? { previousSegments: options.previous.segments } : {}) };
+    }, true);
+    h.reviewer.append(pcm(23, 900)); await settle();
+    // 前一段（0–20 秒）的請求附了 20–23 秒的後文，也被擋下；重試不附後文就成功，這一段沒有遺失。
+    expect(h.query).toHaveBeenCalledTimes(2);
+    expect(h.query.mock.calls[1][0]).toMatchObject({ isolated: true, audio: { startSeconds: 0, endSeconds: 20 } });
+    expect(gaps(h.events)).toEqual([]);
+    h.reviewer.append(pcm(20, 900)); await settle();
+    expect(gaps(h.events)).toEqual([[20, 40]]); expect(errored(h.events)).toBe(false);
+    expect(h.events.some(event => event.type === 'precision-status' && event.state === 'waiting' && event.message.includes('拒絕處理上一段聲音'))).toBe(true);
+    // 下一段：不補翻被擋下的那段（從 40 秒開始），聲音也從 40 秒裁起，一次就成功。
+    const before = h.query.mock.calls.length;
+    h.reviewer.append(pcm(20, 900)); await settle();
+    expect(h.query).toHaveBeenCalledTimes(before + 1);
+    expect(h.query.mock.calls.at(-1)![0]).toMatchObject({ startSeconds: 40, endSeconds: 60, isolated: false, audio: { startSeconds: 40 } });
+    expect(h.events.flatMap(event => event.type === 'precision-result' ? [[event.window.startSeconds, event.window.endSeconds]] : [])).toEqual([[0, 20], [40, 60]]);
+    // 之後恢復正常的銜接校對。
+    h.reviewer.append(pcm(20, 900)); await settle();
+    expect(h.query.mock.calls.at(-1)![0]).toMatchObject({ startSeconds: 60, previous: { startSeconds: 40, endSeconds: 60 }, audio: { startSeconds: 40 } });
+    expect(gaps(h.events)).toEqual([[20, 40]]);
+    h.reviewer.close();
+  });
+  it('補翻時被擋下：放棄更早的那段，只重試目前這一段', async () => {
+    let calls = 0;
+    const h = harness(async () => {
+      calls++;
+      if (calls === 1) throw new Error('AI 回覆格式不完整');
+      if (calls === 2) throw new IncompleteReviewError('PROHIBITED_CONTENT', true);
+      return { segments: [{ direction: 'zh-ja', original: '後一段', translation: '後半' }] };
+    }, true);
+    h.reviewer.append(pcm(23, 900)); await settle();
+    h.reviewer.append(pcm(20, 900)); await settle();
+    expect(h.query.mock.calls[1][0]).toMatchObject({ startSeconds: 0, endSeconds: 40 });
+    expect(h.query.mock.calls[2][0]).toMatchObject({ startSeconds: 20, endSeconds: 40, isolated: true, audio: { startSeconds: 20 } });
+    expect(gaps(h.events)).toEqual([[0, 20]]);
+    expect(h.events.flatMap(event => event.type === 'precision-result' ? [[event.window.startSeconds, event.window.endSeconds]] : [])).toEqual([[20, 40]]);
+    h.reviewer.close();
+  });
+  it('一直被擋下時容忍較長的一段，連續十段才停止整場', async () => {
+    const h = harness(async () => { throw new IncompleteReviewError('OTHER', true); }, true);
+    h.reviewer.append(pcm(23, 900)); await settle();
+    for (let index = 1; index < MAX_CONSECUTIVE_BLOCKED - 1; index++) { h.reviewer.append(pcm(20, 900)); await settle(); }
+    expect(errored(h.events)).toBe(false); expect(gaps(h.events)).toHaveLength(MAX_CONSECUTIVE_BLOCKED - 1);
+    h.reviewer.append(pcm(20, 900)); await settle();
+    expect(h.events.some(event => event.type === 'precision-status' && event.state === 'error' && event.message.includes('連續 10 段'))).toBe(true);
+    // 每段最多兩次請求（附前文一次、只送自己一次；被擋下之後的段落一開始就不附前文，但仍會換成不帶文字再試一次）。
+    expect(h.query.mock.calls.length).toBeLessThanOrEqual(MAX_CONSECUTIVE_BLOCKED * 2);
     h.reviewer.close();
   });
   it('JSON 被截斷也改用精簡請求；逾時與網路問題仍照原本的方式重試', async () => {

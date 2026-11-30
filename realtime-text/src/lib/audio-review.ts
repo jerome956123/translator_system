@@ -30,7 +30,8 @@ const REASONS: Record<string, string> = {
 /** Google 有回應，但不是一份完整的結果（結束原因不是 STOP、沒有內容，或 JSON 壞掉）。同樣的請求再送一次多半得到同樣的結果。 */
 export class IncompleteReviewError extends Error {
   readonly reason: string;
-  constructor(reason: unknown, blocked = false) {
+  /** blocked：Google 在產生任何內容之前就拒絕了這次請求（送出的聲音或文字），不是回覆寫到一半。 */
+  constructor(reason: unknown, readonly blocked = false) {
     const code = typeof reason === 'string' && /^[A-Z_]{1,40}$/.test(reason) ? reason : 'EMPTY';
     super(`原音翻譯${blocked ? '請求被 Google 擋下' : REASONS[code] ?? '回覆中途結束'}（${code}）`);
     this.name = 'IncompleteReviewError'; this.reason = code;
@@ -59,6 +60,8 @@ export interface ReviewOptions extends ReviewInput {
   languageRetry?: boolean;
   /** 上一次回覆不完整後的精簡請求：不帶先前譯文與上下文、不指定取樣溫度、輸出上限加倍。 */
   simplified?: boolean;
+  /** 請求被 Google 擋下後的重試：除了精簡之外，連講者最近說的話也不帶，只留使用者自己的設定。 */
+  isolated?: boolean;
   settings: SessionSettings;
   signal: AbortSignal;
   beforeRequest: (usage: ReviewUsage) => boolean;
@@ -112,7 +115,8 @@ export async function reviewAudio(options: ReviewOptions): Promise<ReviewResult>
     || options.audio.startSeconds > options.previous.startSeconds || options.audio.endSeconds < options.endSeconds))
     throw new Error('前後段原音範圍不完整，無法進行銜接校對。');
   // 精簡請求拿掉先前的原文與譯文：那些文字若帶著重複或被擋下的內容，會讓每一次請求都卡在同一個地方。
-  const settings: SessionSettings = options.simplified ? { ...options.settings, recent: undefined, context: undefined } : options.settings;
+  const settings: SessionSettings = options.simplified ? { ...options.settings, recent: undefined, context: undefined,
+    ...(options.isolated ? { speakerNotes: undefined } : {}) } : options.settings;
   const prompt = reviewPrompt(options, settings) + (options.languageRetry
     ? '\nLANGUAGE REPAIR: The previous output used the wrong language. Re-listen to this original audio, independently identify each sourceLanguage, and return the opposite targetLanguage. Ensure translation is in the stated target language; do not echo the original.' : '')
     + (options.simplified ? '\nOUTPUT REPAIR: An earlier attempt at this clip did not finish. Write each spoken phrase exactly once, as many times as it was actually said and no more; never continue a repetition beyond the audio. Keep the output as short as the speech requires.' : '');
