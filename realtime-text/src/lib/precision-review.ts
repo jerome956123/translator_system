@@ -16,7 +16,8 @@ export const RETRY_DELAYS_MS = [1000, 3000];
 export const MAX_CONSECUTIVE_FAILURES = 3;
 /** Google 拒絕處理某一段聲音是內容造成的，不是服務壞掉：容忍較長的一段（例如一首歌），連續這麼多段才停止。 */
 export const MAX_CONSECUTIVE_BLOCKED = 10;
-const isBlocked = (error: unknown): error is IncompleteReviewError => error instanceof IncompleteReviewError && error.blocked;
+/** 請求被擋下，或回覆被安全過濾、引用判定中止：都是這段聲音的內容造成的，處理方式相同。 */
+const isBlocked = (error: unknown): error is IncompleteReviewError => error instanceof IncompleteReviewError && error.content;
 const MAX_QUEUE = 3;
 /** 視為「沒有訊號」的最大振幅（16-bit）。只涵蓋數位靜音與硬體抖動，不是音量門檻。 */
 const SILENCE_PEAK = 2;
@@ -188,7 +189,7 @@ export class PrecisionReviewer {
               languageRetried = true; attempt++;
               this.status('working', '譯文語言不符，正在重新翻譯這段原音…');
             } else if (!timedOut && isBlocked(error) && !isolated) {
-              // Google 在產生內容之前就拒絕了這次請求：問題在送出去的聲音或文字。
+              // Google 拒絕了這次請求，或把回覆判定為不能輸出：問題在送出去的聲音或文字的內容。
               // 只送這一段自己的聲音再試一次：不附前一段的聲音與後文，也不帶任何先前的文字。
               // 這樣只有真正被拒絕的那一段會留下缺口，前後相鄰的段落不會因為附帶了它而一起失敗。
               isolated = true; simplified = true; attempt++;

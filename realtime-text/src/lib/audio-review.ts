@@ -30,12 +30,31 @@ const REASONS: Record<string, string> = {
 /** Google 有回應，但不是一份完整的結果（結束原因不是 STOP、沒有內容，或 JSON 壞掉）。同樣的請求再送一次多半得到同樣的結果。 */
 export class IncompleteReviewError extends Error {
   readonly reason: string;
+  /** 這段聲音的內容造成的拒絕（請求被擋下、安全過濾、引用判定）：再送同一段聲音也一樣，而且會連累附帶它的前後段。 */
+  readonly content: boolean;
   /** blocked：Google 在產生任何內容之前就拒絕了這次請求（送出的聲音或文字），不是回覆寫到一半。 */
-  constructor(reason: unknown, readonly blocked = false) {
+  constructor(reason: unknown, readonly blocked = false, ratings?: unknown) {
     const code = typeof reason === 'string' && /^[A-Z_]{1,40}$/.test(reason) ? reason : 'EMPTY';
-    super(`原音翻譯${blocked ? '請求被 Google 擋下' : REASONS[code] ?? '回覆中途結束'}（${code}）`);
+    const category = flaggedCategory(ratings);
+    super(`原音翻譯${blocked ? '請求被 Google 擋下' : REASONS[code] ?? '回覆中途結束'}（${code}${category ? `：${category}` : ''}）`);
     this.name = 'IncompleteReviewError'; this.reason = code;
+    this.content = blocked || CONTENT_REASONS.has(code);
   }
+}
+const CONTENT_REASONS = new Set(['SAFETY', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII', 'RECITATION']);
+const CATEGORIES: Record<string, string> = {
+  HARM_CATEGORY_HARASSMENT: '騷擾', HARM_CATEGORY_HATE_SPEECH: '仇恨言論', HARM_CATEGORY_SEXUALLY_EXPLICIT: '性相關內容',
+  HARM_CATEGORY_DANGEROUS_CONTENT: '危險內容', HARM_CATEGORY_CIVIC_INTEGRITY: '選舉與公共議題', HARM_CATEGORY_JAILBREAK: '規避限制',
+};
+const PROBABILITY = ['NEGLIGIBLE', 'LOW', 'MEDIUM', 'HIGH'];
+/** Google 附上的分類評分裡，被標為擋下（或機率最高）的那一類；只回傳已知的分類名稱，不把回應裡的任意文字放進訊息。 */
+function flaggedCategory(ratings: unknown): string | undefined {
+  if (!Array.isArray(ratings)) return;
+  const known = ratings.filter((item): item is { category: string; probability?: string; blocked?: boolean } =>
+    Boolean(item) && typeof item.category === 'string' && item.category in CATEGORIES);
+  const rank = (item: { probability?: string }) => PROBABILITY.indexOf(item.probability ?? '');
+  const worst = known.find(item => item.blocked === true) ?? known.filter(item => rank(item) >= 2).sort((a, b) => rank(b) - rank(a))[0];
+  return worst && CATEGORIES[worst.category];
 }
 /** 值得換一種請求再試的失敗：回覆不完整，或內容不是合法的 JSON。 */
 export const isIncompleteReview = (error: unknown) => error instanceof IncompleteReviewError || error instanceof SyntaxError;
@@ -175,8 +194,9 @@ export async function reviewAudio(options: ReviewOptions): Promise<ReviewResult>
     options.onUsage(usage);
   }
   const candidate = data.candidates?.[0];
-  if (!candidate) throw new IncompleteReviewError(data.promptFeedback?.blockReason, Boolean(data.promptFeedback?.blockReason));
-  if (candidate.finishReason !== 'STOP') throw new IncompleteReviewError(candidate.finishReason);
+  if (!candidate) throw new IncompleteReviewError(data.promptFeedback?.blockReason, Boolean(data.promptFeedback?.blockReason),
+    data.promptFeedback?.safetyRatings);
+  if (candidate.finishReason !== 'STOP') throw new IncompleteReviewError(candidate.finishReason, false, candidate.safetyRatings);
   const text = (candidate.content?.parts ?? []).filter((part: { thought?: boolean }) => !part.thought)
     .map((part: { text?: string }) => part.text ?? '').join('');
   const result = JSON.parse(text);

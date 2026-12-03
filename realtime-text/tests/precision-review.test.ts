@@ -144,15 +144,37 @@ describe('回聽不受 VAD／即時文字影響', () => {
     h.reviewer.close();
   });
   it('精簡請求也不完整就放棄這段（每段最多兩次請求），連續三段才停止，並說明實際原因', async () => {
-    const h = harness(async () => { throw new IncompleteReviewError('RECITATION'); }, true);
+    const h = harness(async () => { throw new IncompleteReviewError('MAX_TOKENS'); }, true);
     h.reviewer.append(pcm(23, 900)); await settle();
     expect(h.query).toHaveBeenCalledTimes(2); expect(errored(h.events)).toBe(false);
     h.reviewer.append(pcm(20, 900)); await settle();
     h.reviewer.append(pcm(20, 900)); await settle();
     expect(h.query).toHaveBeenCalledTimes(6);
     const stopped = h.events.find(event => event.type === 'precision-status' && event.state === 'error');
-    expect(stopped).toMatchObject({ message: expect.stringContaining('連續 3 段原音翻譯失敗（原音翻譯回覆被判定為引用既有內容而中止（RECITATION））') });
+    expect(stopped).toMatchObject({ message: expect.stringContaining('連續 3 段原音翻譯失敗（原音翻譯回覆超過長度上限（MAX_TOKENS））') });
     h.reviewer.close();
+  });
+  it('安全過濾或引用判定中止的回覆和請求被擋下一樣處理：只留那一段的缺口，連續三段不停止', async () => {
+    for (const reason of ['SAFETY', 'RECITATION', 'PROHIBITED_CONTENT']) {
+      let calls = 0;
+      const h = harness(async options => {
+        calls++;
+        // 20–80 秒的內容會被過濾：只要請求的聲音涵蓋它就失敗。
+        if (options.audio.startSeconds < 80 && options.audio.endSeconds > 20) throw new IncompleteReviewError(reason);
+        return { segments: [{ direction: 'zh-ja', original: `第 ${calls} 次`, translation: '結果' }],
+          ...(options.previous ? { previousSegments: options.previous.segments } : {}) };
+      }, true);
+      h.reviewer.append(pcm(23, 900)); await settle();
+      for (let index = 0; index < 4; index++) { h.reviewer.append(pcm(20, 900)); await settle(); }
+      // 前一段靠不附後文的重試救回；被過濾的三段各自留下缺口；之後的一段一次成功，整場沒有停止。
+      expect(gaps(h.events)).toEqual([[20, 40], [40, 60], [60, 80]]); expect(errored(h.events)).toBe(false);
+      expect(h.events.flatMap(event => event.type === 'precision-result' ? [[event.window.startSeconds, event.window.endSeconds]] : []))
+        .toEqual([[0, 20], [80, 100]]);
+      // 被過濾的段落：第一段送兩次（附前文、只送自己），之後每段也是兩次（不附前一段、再不附後文與文字），沒有補翻。
+      expect(h.query.mock.calls.filter(call => call[0].startSeconds >= 20 && call[0].startSeconds < 80).every(call => call[0].endSeconds - call[0].startSeconds === 20)).toBe(true);
+      expect(h.query.mock.calls.at(-1)![0]).toMatchObject({ startSeconds: 80, isolated: false, audio: { startSeconds: 80 } });
+      h.reviewer.close();
+    }
   });
   it('請求被 Google 擋下：只送這一段自己的聲音重試，不附前一段的聲音與任何先前的文字', async () => {
     let calls = 0;

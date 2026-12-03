@@ -94,7 +94,26 @@ describe('直接原音回聽與額外費用', () => {
     // 整個請求被擋下時沒有 candidates，原因在 promptFeedback。
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ promptFeedback: { blockReason: 'PROHIBITED_CONTENT' } }))));
     expect(await failure()).toMatchObject({ blocked: true, message: expect.stringContaining('請求被 Google 擋下（PROHIBITED_CONTENT）') });
-    respond([], undefined, 'SAFETY'); expect((await failure()).blocked).toBe(false);
+    respond([], undefined, 'SAFETY'); expect(await failure()).toMatchObject({ blocked: false, content: true });
+    // 內容造成的中止（安全過濾、引用判定）和長度、格式問題分開：前者再送同一段聲音也沒有用。
+    for (const [reason, content] of [['RECITATION', true], ['PROHIBITED_CONTENT', true], ['BLOCKLIST', true], ['SPII', true],
+      ['MAX_TOKENS', false], ['MALFORMED_RESPONSE', false], ['OTHER', false]] as const) {
+      respond([], undefined, reason); expect((await failure()).content).toBe(content);
+    }
+    // Google 附上分類評分時，訊息說出是哪一類；只認已知的分類，不把回應裡的任意文字放進訊息。
+    const rated = (safetyRatings: unknown, extra: object = {}) => vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      candidates: [{ finishReason: 'SAFETY', safetyRatings }], ...extra }))));
+    rated([{ category: 'HARM_CATEGORY_HARASSMENT', probability: 'NEGLIGIBLE' },
+      { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', probability: 'MEDIUM', blocked: true }]);
+    expect((await failure()).message).toBe('原音翻譯內容被 Google 的安全過濾擋下（SAFETY：性相關內容）');
+    rated([{ category: 'HARM_CATEGORY_HATE_SPEECH', probability: 'MEDIUM' }, { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', probability: 'HIGH' }]);
+    expect((await failure()).message).toContain('（SAFETY：危險內容）');
+    rated([{ category: 'HARM_CATEGORY_HARASSMENT', probability: 'LOW' }, { category: '<i>x</i>', probability: 'HIGH', blocked: true }, null]);
+    expect((await failure()).message).toBe('原音翻譯內容被 Google 的安全過濾擋下（SAFETY）');
+    rated('not a list'); expect((await failure()).message).toContain('（SAFETY）');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ promptFeedback: { blockReason: 'SAFETY',
+      safetyRatings: [{ category: 'HARM_CATEGORY_HATE_SPEECH', probability: 'HIGH', blocked: true }] } }))));
+    expect((await failure()).message).toBe('原音翻譯請求被 Google 擋下（SAFETY：仇恨言論）');
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ candidates: [] }))));
     expect((await failure()).message).toContain('沒有回傳內容');
     // 不把回應裡的任意文字放進訊息。
