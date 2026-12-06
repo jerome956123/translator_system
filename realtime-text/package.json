@@ -2,6 +2,7 @@
   "name": "gemini-realtime-text-translator",
   "version": "2.13.4",
   "private": true,
+  "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
     "dev": "vite --port 3000",
