@@ -5,6 +5,8 @@ import type { Pace, Quality } from './config';
 export interface TranslationResult {
   text: string;
   direction?: Direction;
+  /** 自動偵測語言時，AI 判斷出的原文語言名稱。 */
+  language?: string;
   original?: string;
   corrections?: ContextCorrection[];
   inputTokens?: number;
@@ -84,6 +86,8 @@ export interface Caption {
   revisedAt?: number;
   /** 精準模式標示的講者（試作）；沒有開啟或無法判斷時不帶。 */
   speaker?: Speaker;
+  /** 自動偵測語言時，AI 判斷出的原文語言名稱（例如「韓語」）；其他模式不帶。 */
+  language?: string;
   id: string;
   sessionId: string;
   direction: Direction;

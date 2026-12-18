@@ -1,4 +1,4 @@
-import { DIRECTIONS, type Direction, type Language, type ServerMessage } from '../../shared/protocol';
+import { AUTO_DIRECTION, DIRECTIONS, type Direction, type Language, type ServerMessage } from '../../shared/protocol';
 import { AudioCapture, pcmLevel, type CaptureOptions } from '../audio/capture';
 import { RecentAudio } from '../audio/recent-audio';
 import { pricesFor, readableError } from './config';
@@ -163,7 +163,7 @@ export class BrowserTranslationSession {
     const current = this.tasks.get(task.captionId);
     // 相容前綴可以先顯示譯文，但不能用舊句的校對結果覆寫新原文。
     if (!current || current.revision !== task.revision || current.text !== task.text) return;
-    if (result.original?.trim()) this.applyEdit(current, result.original, result.text, result.direction ?? current.direction);
+    if (result.original?.trim()) this.applyEdit(current, result.original, result.text, result.direction ?? current.direction, result.language);
     for (const correction of result.corrections ?? []) {
       const supplied = task.review?.find(item => item.captionId === correction.captionId && item.revision === correction.revision);
       const target = this.tasks.get(correction.captionId);
@@ -179,7 +179,7 @@ export class BrowserTranslationSession {
     }
   }
 
-  private applyEdit(task: TranslationTask, original: string, translation: string, direction: Direction) {
+  private applyEdit(task: TranslationTask, original: string, translation: string, direction: Direction, language?: string) {
     if (!original.trim() || !translation.trim() || !plausibleTranslation(translation, direction)) return;
     const localized = { original: sourceText(original.trim(), direction),
       translation: translatedText(translation.trim(), direction), direction };
@@ -187,7 +187,8 @@ export class BrowserTranslationSession {
     this.tasks.set(task.captionId, {...task, direction});
     if ([...this.tasks.keys()].at(-1) === task.captionId) this.previousLanguage = directionSource(direction);
     this.send({ type: 'caption-correction', sessionId: this.id, captionId: task.captionId,
-      revision: task.revision, ...localized, final: task.final, corrected: localized.original !== sourceText(task.text, direction) });
+      revision: task.revision, ...localized, ...(language ? { language } : {}), final: task.final,
+      corrected: localized.original !== sourceText(task.text, direction) });
   }
 
   private send(event: ServerMessage) { if (!this.disposed) this.emit(event); }
@@ -207,7 +208,8 @@ export class BrowserTranslationSession {
       await this.capture.prepare();
       if (this.stopping || this.disposed) return;
       // Preserve audio captured while model setup is pending (the v2.3.3 fix).
-      const language = this.settings.pair ? [] : DIRECTIONS[this.settings.direction].source;
+      // 雙向配對與自動偵測都不指定聽寫語言，讓辨識服務自行判斷。
+      const language = this.settings.pair || this.settings.direction === AUTO_DIRECTION ? [] : DIRECTIONS[this.settings.direction].source;
       const connection = this.ptt
         ? this.stt.connect(this.settings.apiKey, language, this.settings.customVocabulary, true)
         : this.stt.connect(this.settings.apiKey, language, this.settings.customVocabulary);

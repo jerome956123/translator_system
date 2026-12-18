@@ -24,6 +24,7 @@ function validCaption(value: unknown): value is Caption {
     && (item.revisedAt === undefined || count(item.revisedAt))
     && (item.corrected === undefined || typeof item.corrected === 'boolean')
     && (item.speaker === undefined || isSpeaker(item.speaker))
+    && (item.language === undefined || text(item.language))
     && (gap === undefined || (typeof gap === 'object' && gap !== null && count(gap.startSeconds) && count(gap.endSeconds) && text(gap.message)));
 }
 

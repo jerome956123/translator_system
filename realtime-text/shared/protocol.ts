@@ -5,9 +5,13 @@ export const DIRECTIONS = {
   'en-zh': { source: 'en-US', sourceLabel: 'English', target: 'zh-Hant', targetLabel: '繁體中文' },
   'ja-en': { source: 'ja-JP', sourceLabel: '日本語', target: 'en', targetLabel: 'English' },
   'en-ja': { source: 'en-US', sourceLabel: 'English', target: 'ja', targetLabel: '日本語' },
+  // 不指定來源語言：聽到什麼語言都翻成繁體中文（單向）。「xx」不是語言代碼，只代表「由 AI 判斷」。
+  'xx-zh': { source: 'auto', sourceLabel: '自動偵測語言', target: 'zh-Hant', targetLabel: '繁體中文' },
 } as const;
 
 export type Direction = keyof typeof DIRECTIONS;
+export const AUTO_DIRECTION = 'xx-zh' as const;
+export const AUTO_LABEL = '自動偵測語言 → 繁體中文';
 export type Language = 'zh' | 'ja' | 'en';
 export const LANGUAGE_PAIRS = {
   'zh-ja': { languages: ['zh', 'ja'], label: '繁體中文 ↔ 日本語' },
@@ -15,6 +19,8 @@ export const LANGUAGE_PAIRS = {
   'ja-en': { languages: ['ja', 'en'], label: '日本語 ↔ English' },
 } as const;
 export type LanguagePair = keyof typeof LANGUAGE_PAIRS;
+/** 畫面上的「翻譯語言」選項：三組雙向配對，加上單向的自動偵測。 */
+export type LanguageChoice = LanguagePair | typeof AUTO_DIRECTION;
 export type Mode = 'saving' | 'fast';
 export type AudioSource = 'microphone' | 'display';
 export type ListeningMode = 'automatic' | 'push-to-talk';
@@ -30,6 +36,8 @@ export interface PrecisionSegment {
   original: string;
   translation: string;
   speaker?: Speaker;
+  /** 自動偵測語言時，AI 判斷出的原文語言名稱（繁體中文，例如「韓語」）。 */
+  language?: string;
 }
 export interface PrecisionWindow {
   id: string;
@@ -65,9 +73,9 @@ export type ServerMessage =
   | { type: 'precision-gap'; sessionId: string; gapId: string; startSeconds: number; endSeconds: number; message: string; receivedAt: number }
   | { type: 'status'; sessionId: string; status: 'connecting' | 'ready' | 'listening' | 'finishing' | 'stopped'; message?: string }
   | { type: 'audio-level'; sessionId: string; level: number }
-  | { type: 'transcript'; sessionId: string; captionId: string; paragraphId?: string; direction?: Direction; origin?: 'precision' | 'live'; speaker?: Speaker; rawText?: string; revision: number; text: string; final: boolean; receivedAt: number }
+  | { type: 'transcript'; sessionId: string; captionId: string; paragraphId?: string; direction?: Direction; origin?: 'precision' | 'live'; speaker?: Speaker; language?: string; rawText?: string; revision: number; text: string; final: boolean; receivedAt: number }
   | { type: 'translation'; sessionId: string; captionId: string; revision: number; requestId: string; direction?: Direction; text: string; final: boolean; firstTokenAt?: number }
-  | { type: 'caption-correction'; sessionId: string; captionId: string; revision: number; direction?: Direction; speaker?: Speaker; original: string; translation: string; final: boolean; corrected: boolean }
+  | { type: 'caption-correction'; sessionId: string; captionId: string; revision: number; direction?: Direction; speaker?: Speaker; language?: string; original: string; translation: string; final: boolean; corrected: boolean }
   | { type: 'usage'; sessionId: string; usage: UsageSnapshot }
   | { type: 'remove-captions'; sessionId: string; captionIds: string[] }
   | { type: 'warning'; sessionId: string; message: string }

@@ -1,7 +1,7 @@
-import { DIRECTIONS, LANGUAGE_PAIRS, type Direction, type Language, type LanguagePair } from '../../shared/protocol';
+import { AUTO_DIRECTION, DIRECTIONS, LANGUAGE_PAIRS, type Direction, type Language, type LanguagePair } from '../../shared/protocol';
 import { MAX_OUTPUT_TOKENS, QUALITY_MODELS, redactKey, type Quality } from './config';
 import type { ReviewCaption, TranslationResult } from './types';
-import { translationSchema, streamedTranslation, streamedSourceLanguage, parseTranslationResult } from './structured';
+import { AUTO_TRANSLATION_SCHEMA, translationSchema, streamedTranslation, streamedSourceLanguage, parseTranslationResult } from './structured';
 import { sourceText, translatedText } from './chinese';
 import { directionFor, isPairLanguage } from './languages';
 import { plausibleTranslation, TranslationLanguageError } from './translation-language';
@@ -10,8 +10,13 @@ import { guidanceData, guidanceRules, recentRules, type TranslationGuidance } fr
 export function translationPrompt(text: string, context: string, direction: Direction,
   review: ReviewCaption[] = [], following = '', vocabulary: string[] = [], pair?: LanguagePair, audioLanguage?: Language,
   guidance?: TranslationGuidance, recent?: [string, string][]) {
-  const languages: readonly Language[] = pair ? LANGUAGE_PAIRS[pair].languages : [direction.slice(0, 2) as Language, direction.slice(3) as Language];
-  const route = pair ? `BIDIRECTIONAL pair: ${LANGUAGE_PAIRS[pair].label}.
+  const auto = !pair && direction === AUTO_DIRECTION;
+  const languages: readonly Language[] = pair ? LANGUAGE_PAIRS[pair].languages
+    : auto ? ['zh'] : [direction.slice(0, 2) as Language, direction.slice(3) as Language];
+  const route = auto ? `Source: ANY language, not known in advance. Identify the language of CURRENT from the speech itself and output its name in Taiwan Traditional Chinese as sourceLanguage (for example 韓語, 泰語, 法語, 中文; 未知 if you cannot tell). Target: Taiwan Traditional Chinese; output targetLanguage "zh".
+The original field stays in the language that was spoken, in that language's own script: never translate, transliterate or romanize it. The translation field is ALWAYS Taiwan Traditional Chinese, whatever the source language is; never copy a non-Chinese original into it. If CURRENT is already Chinese, the translation is the same sentence in Taiwan Traditional Chinese.
+Context and REVIEW captions may be in a different language from CURRENT; detect CURRENT independently. A review correction keeps that caption's own language for its original and Taiwan Traditional Chinese for its translation.`
+    : pair ? `BIDIRECTIONAL pair: ${LANGUAGE_PAIRS[pair].label}.
 For EVERY request detect the main spoken language of CURRENT speech and output sourceLanguage as ${LANGUAGE_PAIRS[pair].languages.join(' or ')}. Also output targetLanguage, the OTHER language of this pair. Routing: ${LANGUAGE_PAIRS[pair].languages.map(source => `${source} -> ${directionFor(pair, source).slice(3)}`).join('; ')}. The translation field MUST be in targetLanguage, never a copy of the Japanese original when the target is Chinese. Never keep a fixed direction from earlier turns or translate into the detected source language.
 Context may be in either language. Use it to disambiguate, but detect CURRENT independently. Loanwords, proper names, and occasional foreign words do not by themselves change the main language. For mixed speech choose its dominant language and preserve the whole meaning.
 For REVIEW corrections also output each caption's own sourceLanguage and translate it to its opposite language; review captions can have different directions.`
@@ -63,7 +68,9 @@ export async function streamTranslation(options: Options): Promise<TranslationRe
 
 async function streamTranslationAttempt(options: Options, languageRetry: boolean): Promise<TranslationResult> {
   const prompt = translationPrompt(options.text, options.context, options.direction, options.review, options.following, options.vocabulary, options.pair, options.audioLanguage, options.guidance, options.recent)
-    + (languageRetry ? '\nLANGUAGE REPAIR: The prior response used the wrong translation language. Re-detect CURRENT independently; return sourceLanguage and the opposite targetLanguage. Japanese speech must become Taiwan Traditional Chinese in a zh-ja pair. Do not copy the original into translation.' : '');
+    + (!languageRetry ? '' : !options.pair && options.direction === AUTO_DIRECTION
+      ? '\nLANGUAGE REPAIR: The prior response did not put the translation in Taiwan Traditional Chinese. Keep original in the language that was spoken and write translation in Taiwan Traditional Chinese only. Do not copy the original into translation.'
+      : '\nLANGUAGE REPAIR: The prior response used the wrong translation language. Re-detect CURRENT independently; return sourceLanguage and the opposite targetLanguage. Japanese speech must become Taiwan Traditional Chinese in a zh-ja pair. Do not copy the original into translation.');
   let text = '';
   let inputTokens: number | undefined;
   let outputTokens: number | undefined;
@@ -79,7 +86,8 @@ async function streamTranslationAttempt(options: Options, languageRetry: boolean
       body: JSON.stringify({
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
         generationConfig: { maxOutputTokens: MAX_OUTPUT_TOKENS, thinkingConfig: { thinkingLevel: engine.thinkingLevel },
-          responseMimeType: 'application/json', responseJsonSchema: translationSchema(options.pair, options.audioLanguage) },
+          responseMimeType: 'application/json', responseJsonSchema: !options.pair && options.direction === AUTO_DIRECTION
+            ? AUTO_TRANSLATION_SCHEMA : translationSchema(options.pair, options.audioLanguage) },
       }),
     });
     if (!response.ok) {
@@ -134,7 +142,7 @@ async function streamTranslationAttempt(options: Options, languageRetry: boolean
     if (!text.trim()) throw new Error('翻譯沒有回傳文字；請檢查模型額度或重試。');
     if (finishReason !== 'STOP') throw new Error(finishReason === 'MAX_TOKENS'
       ? '這段翻譯超過長度限制，已保留未完成草稿。' : '翻譯串流未完整結束，已保留草稿。');
-    const result = parseTranslationResult(text, options.pair, options.audioLanguage);
+    const result = parseTranslationResult(text, options.pair, options.audioLanguage, options.direction);
     const direction = result.direction ?? options.direction;
     return { ...result, original: sourceText(result.original!, direction),
       text: translatedText(result.text, direction), inputTokens, outputTokens };

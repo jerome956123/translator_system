@@ -15,7 +15,7 @@ interface Capture {
 }
 
 /** 講者最近說的話：語言加上原文結尾的片段，給下一次請求當作接續標籤的線索。 */
-export const speakerNote = (direction: Direction, original: string) => `${direction.slice(0, 2)}: ${original.slice(-80)}`;
+export const speakerNote = (direction: Direction, original: string, language?: string) => `${language ?? direction.slice(0, 2)}: ${original.slice(-80)}`;
 
 /** The original-audio pass is the sole translator. No Live WebSocket or text SSE pipeline. */
 export class PrecisionTranslationSession {
@@ -81,7 +81,8 @@ export class PrecisionTranslationSession {
         }
         paragraphs.push(paragraphId);
         // Publish completed original and translation together in the main transcript history.
-        const speaker = segment.speaker ? { speaker: segment.speaker } : {};
+        // 講者與偵測到的語言都是標籤：跟著每段一起送，校對後也跟著更新。
+        const speaker = { ...(segment.speaker ? { speaker: segment.speaker } : {}), ...(segment.language ? { language: segment.language } : {}) };
         this.send({ type: 'transcript', sessionId: this.id, captionId, paragraphId,
           origin: 'precision', direction: segment.direction, ...speaker, revision, text: segment.original,
           rawText: segment.original, final: true, receivedAt: Date.now() });
@@ -112,7 +113,7 @@ export class PrecisionTranslationSession {
       if (this.settings.speakers) {
         const notes = { ...this.initialSpeakerNotes };
         for (const window of this.contextWindows.values()) for (const segment of window.segments)
-          if (segment.speaker) notes[segment.speaker] = speakerNote(segment.direction, segment.original);
+          if (segment.speaker) notes[segment.speaker] = speakerNote(segment.direction, segment.original, segment.language);
         this.settings.speakerNotes = notes;
       }
     } else this.send(event);

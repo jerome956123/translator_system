@@ -14,6 +14,8 @@ export interface CaptionParagraph {
   corrected: boolean;
   gap?: CaptionGap;
   speaker?: Speaker;
+  /** 自動偵測語言時，這一格原文的語言名稱。 */
+  language?: string;
 }
 
 export const speakerLabel = (speaker: Speaker) => `講者 ${speaker}`;
@@ -55,14 +57,17 @@ export function groupCaptions(captions: Caption[]): CaptionParagraph[] {
     const sameTurn = Boolean(paragraph && caption.speaker && paragraph.speaker === caption.speaker && !caption.gap && !paragraph.gap
       && paragraph.sessionId === caption.sessionId && paragraph.original.length < SPEAKER_TURN_MAX_CHARS);
     // 換了講者就另起一格，即使語言相同、仍在同一個段落編號內。
+    // 自動偵測：判斷出的語言換了也另起一格；還沒有語言標籤的草稿不因此被切開。
+    const otherLanguage = Boolean(paragraph?.language && caption.language && paragraph.language !== caption.language);
     if (!paragraph || !(sameParagraph || sameTurn) || paragraph.direction !== caption.direction
-      || paragraph.speaker !== caption.speaker) {
+      || paragraph.speaker !== caption.speaker || otherLanguage) {
       paragraph = { id: `${caption.paragraphId}-${caption.id}`, captions: [], original: '', translation: '', originalFinal: true, translationFinal: true,
         sessionId: caption.sessionId, direction: caption.direction, receivedAt: caption.receivedAt, corrected: false,
         ...(caption.gap ? { gap: caption.gap } : {}), ...(caption.speaker ? { speaker: caption.speaker } : {}) };
       paragraphs.push(paragraph);
     }
     paragraph.captions.push(caption);
+    if (caption.language) paragraph.language ??= caption.language;
     paragraph.original = joinSpeech(paragraph.original, caption.original);
     paragraph.translation = joinSpeech(paragraph.translation, caption.translation);
     paragraph.originalFinal &&= caption.originalFinal;
@@ -77,6 +82,7 @@ export function exportParagraphs(paragraphs: CaptionParagraph[], showOriginal: b
     index === 0 || paragraphs[index - 1].gap || paragraphs[index - 1].sessionId !== item.sessionId || paragraphs[index - 1].direction !== item.direction
       ? `【${DIRECTIONS[item.direction].sourceLabel} → ${DIRECTIONS[item.direction].targetLabel}】` : '',
     item.speaker ? `〔${speakerLabel(item.speaker)}〕` : '',
+    item.language ? `〔原文語言：${item.language}〕` : '',
     showOriginal ? `[原文${item.originalFinal ? '' : '草稿'}] ${item.original}` : '',
     item.translation ? `[譯文${item.translationFinal ? '' : '（草稿）'}] ${item.translation}` : '',
   ].filter(Boolean).join('\n')).filter(Boolean).join('\n\n');

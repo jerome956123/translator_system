@@ -1,8 +1,29 @@
-import { LANGUAGE_PAIRS, type Direction, type Language, type LanguagePair } from '../../shared/protocol';
+import { AUTO_DIRECTION, AUTO_LABEL, LANGUAGE_PAIRS, type Direction, type Language, type LanguageChoice, type LanguagePair } from '../../shared/protocol';
+import { traditionalChinese } from './chinese';
 
 export const LANGUAGE_LABELS: Record<Language, string> = { zh: '繁體中文', ja: '日本語', en: 'English' };
 export const directionSource = (direction: Direction) => direction.slice(0, 2) as Language;
-export const defaultDirection = (pair: LanguagePair) => pair as Direction;
+export const defaultDirection = (choice: LanguageChoice) => choice as Direction;
+
+// 「翻譯語言」選單：雙向配對在前，自動偵測排在最後。
+export const LANGUAGE_CHOICES: readonly { value: LanguageChoice; label: string }[] = [
+  ...(Object.keys(LANGUAGE_PAIRS) as LanguagePair[]).map(value => ({ value, label: LANGUAGE_PAIRS[value].label })),
+  { value: AUTO_DIRECTION, label: AUTO_LABEL },
+];
+export const isLanguageChoice = (value: unknown): value is LanguageChoice =>
+  typeof value === 'string' && (value === AUTO_DIRECTION || value in LANGUAGE_PAIRS);
+/** 自動偵測沒有配對：整場固定翻成繁體中文，不做雙向判斷。 */
+export const choicePair = (choice: LanguageChoice): LanguagePair | undefined => choice === AUTO_DIRECTION ? undefined : choice;
+export const choiceLabel = (choice: LanguageChoice) => choice === AUTO_DIRECTION ? AUTO_LABEL : LANGUAGE_PAIRS[choice].label;
+
+/** AI 回報的語言名稱只當作標籤顯示：整理空白、限制長度；空白或「未知」不顯示。 */
+export function languageName(value: unknown): string | undefined {
+  if (typeof value !== 'string') return;
+  const name = traditionalChinese(value.replace(/\s+/gu, ' ').trim()).slice(0, 16);
+  return name && !/^(未知|不明|無法判斷|unknown|und)$/iu.test(name) ? name : undefined;
+}
+export const isChineseName = (name?: string) => Boolean(name && /中文|華語|國語|普通話|漢語/u.test(name));
+
 export function languageFromCode(code?: string): Language | undefined {
   const language = code?.trim().toLowerCase().replace(/_/g, '-').split('-')[0];
   if (language === 'zh' || language === 'cmn') return 'zh';

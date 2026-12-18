@@ -1,6 +1,6 @@
 import type { ContextCorrection, TranslationResult } from './types';
-import { LANGUAGE_PAIRS, type Language, type LanguagePair } from '../../shared/protocol';
-import { directionFor, isPairLanguage } from './languages';
+import { AUTO_DIRECTION, LANGUAGE_PAIRS, type Direction, type Language, type LanguagePair } from '../../shared/protocol';
+import { directionFor, isPairLanguage, languageName } from './languages';
 import { assertTranslation, plausibleTranslation, strongTextLanguage, TranslationLanguageError } from './translation-language';
 
 export const TRANSLATION_SCHEMA = {
@@ -20,6 +20,17 @@ export const TRANSLATION_SCHEMA = {
     } },
   }, required: ['original', 'translation', 'corrections'],
 };
+
+// 自動偵測：來源語言是 AI 寫出的語言名稱（不限三種），目標固定為繁體中文。
+export const AUTO_TRANSLATION_SCHEMA = { ...TRANSLATION_SCHEMA, required: ['sourceLanguage', 'targetLanguage', ...TRANSLATION_SCHEMA.required], properties: {
+  ...TRANSLATION_SCHEMA.properties,
+  sourceLanguage: { type: 'string', description: 'Name of the language spoken in CURRENT, written in Taiwan Traditional Chinese, e.g. 韓語, 泰語, 法語, 中文. Write 未知 if it cannot be determined.' },
+  targetLanguage: { type: 'string', enum: ['zh'], description: 'Always zh: the translation is Taiwan Traditional Chinese.' },
+  original: { type: 'string', description: 'Corrected current speech in the language it was spoken in, in that language\'s own script. Never translated or romanized.' },
+  translation: { type: 'string', description: 'Only the Taiwan Traditional Chinese translation of the corrected current speech.' },
+  corrections: { ...TRANSLATION_SCHEMA.properties.corrections, items: { ...TRANSLATION_SCHEMA.properties.corrections.items,
+    properties: { ...TRANSLATION_SCHEMA.properties.corrections.items.properties, sourceLanguage: { type: 'string' } } } },
+} };
 
 export function translationSchema(pair?: LanguagePair, audioLanguage?: Language) {
   if (!pair) return TRANSLATION_SCHEMA;
@@ -85,7 +96,8 @@ function streamedField(input: string, field: string, completeOnly = false): stri
 export const streamedTranslation = (input: string) => streamedField(input, 'translation');
 export const streamedSourceLanguage = (input: string) => streamedField(input, 'sourceLanguage', true);
 
-export function parseTranslationResult(input: string, pair?: LanguagePair, audioLanguage?: Language): TranslationResult {
+export function parseTranslationResult(input: string, pair?: LanguagePair, audioLanguage?: Language, direction?: Direction): TranslationResult {
+  const auto = !pair && direction === AUTO_DIRECTION;
   let value: unknown;
   try { value = JSON.parse(input); }
   catch { throw new Error('AI 校對回覆格式不完整，已保留草稿。'); }
@@ -101,6 +113,9 @@ export function parseTranslationResult(input: string, pair?: LanguagePair, audio
     if (strong && result.sourceLanguage !== strong) throw new TranslationLanguageError();
     assertTranslation(result.translation, directionFor(pair, result.sourceLanguage as Language), result.targetLanguage);
   }
+  // 自動偵測：不限制來源語言，但譯文必須是中文（例如日文原文不能原封不動放進譯文）。
+  if (auto) assertTranslation(result.translation, AUTO_DIRECTION, result.targetLanguage);
+  const language = auto ? languageName(result.sourceLanguage) : undefined;
   const corrections = result.corrections.filter((item): item is ContextCorrection => Boolean(item && typeof item === 'object'
     && typeof item.captionId === 'string' && Number.isInteger(item.revision)
     && typeof item.original === 'string' && item.original.trim() && item.original.length <= 400
@@ -110,5 +125,6 @@ export function parseTranslationResult(input: string, pair?: LanguagePair, audio
       && plausibleTranslation(item.translation, directionFor(pair, item.sourceLanguage)))))).slice(0, 2);
   return { original: result.original.trim(), text: result.translation.trim(), corrections,
     ...(pair ? {direction:directionFor(pair, result.sourceLanguage as 'zh'|'ja'|'en')} : {}),
+    ...(language ? { language } : {}),
   };
 }

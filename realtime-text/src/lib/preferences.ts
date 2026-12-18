@@ -1,5 +1,6 @@
 import { DEFAULT_USD_TWD, validExchangeRate } from './currency';
-import { LANGUAGE_PAIRS, type AudioSource, type Language, type LanguagePair, type ListeningMode, type TranslationMode } from '../../shared/protocol';
+import type { AudioSource, Language, LanguageChoice, ListeningMode, TranslationMode } from '../../shared/protocol';
+import { isLanguageChoice } from './languages';
 import { isPace, isQuality, type Pace, type Quality } from './config';
 import { cleanScene, isJapaneseRegister, type JapaneseRegister } from './guidance';
 
@@ -66,8 +67,8 @@ function flag(key: string, fallback: boolean) {
 export type Theme = 'auto' | 'dark' | 'light';
 const isTheme = (value: unknown): value is Theme => value === 'auto' || value === 'dark' || value === 'light';
 const isAudioSource = (value: unknown): value is AudioSource => value === 'microphone' || value === 'display';
-const isLanguagePair = (value: unknown): value is LanguagePair => typeof value === 'string' && value in LANGUAGE_PAIRS;
-export const pairPreference = choice<LanguagePair>('realtime-translator.pair.v1', isLanguagePair, 'zh-ja');
+// 翻譯語言：三組雙向配對，或單向的「自動偵測語言 → 繁體中文」。
+export const pairPreference = choice<LanguageChoice>('realtime-translator.pair.v1', isLanguageChoice, 'zh-ja');
 export const qualityPreference = choice<Quality>('realtime-translator.quality.v1', isQuality, 'economy');
 export const pacePreference = choice<Pace>('realtime-translator.pace.v1', isPace, 'standard');
 export const themePreference = choice<Theme>('realtime-translator.theme.v1', isTheme, 'auto');

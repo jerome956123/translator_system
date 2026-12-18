@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useReducer, useRef, useState, type CSSProperties } from 'react';
-import { DIRECTIONS, LANGUAGE_PAIRS, type AudioSource, type Language, type LanguagePair, type Speaker, type TranslationMode, type TalkState, type ServerMessage } from '../shared/protocol';
+import { AUTO_DIRECTION, DIRECTIONS, LANGUAGE_PAIRS, type AudioSource, type Language, type LanguageChoice, type Speaker, type TranslationMode, type TalkState, type ServerMessage } from '../shared/protocol';
 import { BrowserTranslationSession } from './lib/session';
 import { changedRange, exportParagraphs, gapText, groupCaptions, inlineText, joinSpeech, speakerLabel, type CaptionParagraph } from './lib/paragraphs';
 import { loadApiKey, saveApiKey, loadVocabulary, saveVocabulary, loadExchangeRate, saveExchangeRate, loadTranslationMode, saveTranslationMode,
@@ -15,7 +15,7 @@ import { clearCaptions, loadCaptions, saveCaptions } from './lib/history-store';
 import { INITIAL_USAGE_HISTORY, usageHistory } from './lib/usage-history';
 import { resumeOnReturn, stopWhenHidden } from './lib/page-visibility';
 import { sourceLang, targetLang } from './lib/chinese';
-import { defaultDirection, LANGUAGE_LABELS } from './lib/languages';
+import { choiceLabel, choicePair, defaultDirection, LANGUAGE_CHOICES, LANGUAGE_LABELS } from './lib/languages';
 import { EXCHANGE_RATE_DATE, EXCHANGE_RATE_SOURCE, formatTwd, twdBudgetToUsd, usdToTwd, validExchangeRate } from './lib/currency';
 import { recognitionText, exportComparison, audioTime } from './lib/diagnostics';
 import { PrecisionTranslationSession, speakerNote } from './lib/precision-session';
@@ -79,9 +79,16 @@ export default function App() {
   const [speakingId, setSpeakingId] = useState<string | null>(null);
   const [pendingSeconds, setPendingSeconds] = useState(0);
   const [precisionBusy, setPrecisionBusy] = useState(false);
-  const [pair, setPair] = useState<LanguagePair>(() => pairPreference.load());
-  const direction = defaultDirection(pair);
-  const [translationMode, setTranslationMode] = useState(() => loadTranslationMode());
+  const [languageChoice, setLanguageChoice] = useState<LanguageChoice>(() => pairPreference.load());
+  // 自動偵測語言沒有配對（pair 為 undefined）：整場單向翻成繁體中文。
+  const pair = choicePair(languageChoice);
+  const auto = !pair;
+  const direction = defaultDirection(languageChoice);
+  // 面對面對講需要知道兩邊各說哪一種語言，自動偵測時不能用。
+  const [translationMode, setTranslationMode] = useState<TranslationMode>(() => {
+    const saved = loadTranslationMode();
+    return saved === 'face-to-face' && pairPreference.load() === AUTO_DIRECTION ? 'precision' : saved;
+  });
   const [talkState, setTalkState] = useState<TalkState>('idle');
   const [audioSource, setAudioSource] = useState<AudioSource>(() => audioSourcePreference.load());
   const [audioLevel, setAudioLevel] = useState<number | null>(null);
@@ -105,7 +112,7 @@ export default function App() {
   const [{ total: usage }, dispatchUsage] = useReducer(usageHistory, INITIAL_USAGE_HISTORY);
   const [elapsed, setElapsed] = useState(0);
   const session = useRef<BrowserTranslationSession | PrecisionTranslationSession | null>(null);
-  const sessionPair = useRef<LanguagePair>(pair);
+  const sessionPair = useRef<LanguageChoice>(languageChoice);
   const statusRef = useRef<Status>('idle');
   const startedAt = useRef(0);
   const captionPane = useRef<HTMLDivElement>(null);
@@ -134,10 +141,10 @@ export default function App() {
   const displayRate = running || !validExchangeRate(Number(exchangeRate)) ? sessionExchangeRate : Number(exchangeRate);
   const terms = useMemo(() => parseTerms(vocabulary), [vocabulary]);
   const paragraphs = useMemo(() => groupCaptions(captions), [captions]);
-  const japanesePair = (LANGUAGE_PAIRS[pair].languages as readonly string[]).includes('ja');
+  const japanesePair = Boolean(pair && (LANGUAGE_PAIRS[pair].languages as readonly string[]).includes('ja'));
   const rhythm = PACES[pace];
   const firstText = `${rhythm.minSeconds + rhythm.lookaheadSeconds}–${rhythm.maxSeconds + rhythm.lookaheadSeconds}`;
-  const sides = faceLanguages(pair, faceNear);
+  const sides = faceLanguages(pair ?? 'zh-ja', faceNear);
   const touchDevice = useMemo(() => typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches, []);
   const flip = faceFlip === 'on' || (faceFlip === 'auto' && touchDevice);
   const speakAuto = face ? faceSpeak : autoSpeak;
@@ -222,14 +229,14 @@ export default function App() {
       recent: recentPairs(earlier.filter(item => item.translationFinal && item.translation)
         .map(item => [item.original, item.translation] as [string, string])),
       context: earlier.slice(-4)
-        .map(item => `${DIRECTIONS[item.direction].sourceLabel}: ${item.original}`).join('\n').slice(-512) };
+        .map(item => `${item.language ?? DIRECTIONS[item.direction].sourceLabel}: ${item.original}`).join('\n').slice(-512) };
     // 講者標示（試作）只用在精準模式；接續先前紀錄時帶入每位講者最近說的話，標籤才接得上。
     const speakerNotes: Partial<Record<Speaker, string>> = {};
-    if (speakers) for (const item of earlier) if (item.speaker) speakerNotes[item.speaker] = speakerNote(item.direction, item.original);
+    if (speakers) for (const item of earlier) if (item.speaker) speakerNotes[item.speaker] = speakerNote(item.direction, item.original, item.language);
     const next = manual ? new BrowserTranslationSession({ ...settings, listeningMode: 'push-to-talk', precisionReview: false }, receive)
       : new PrecisionTranslationSession({ ...settings, ...(speakers ? { speakers: true, speakerNotes } : {}) }, receive);
     session.current = next;
-    sessionPair.current = pair;
+    sessionPair.current = languageChoice;
     dispatchUsage({ type: 'start-session', sessionId: next.id });
     if (navigator.wakeLock) void navigator.wakeLock.request('screen').then(lock => {
       if (session.current !== next || !['connecting', 'ready', 'listening'].includes(statusRef.current)) void lock.release();
@@ -402,7 +409,7 @@ export default function App() {
     if (!current || !clip) { setMessage('目前還沒有可回放的音訊，請先開始聆聽。'); return; }
     setAudioClip({ url: URL.createObjectURL(new Blob([clip.wav], {type:'audio/wav'})),
       durationSeconds: clip.durationSeconds, startSeconds: clip.startSeconds, endSeconds: clip.endSeconds,
-      sessionId: current.id, pairLabel: LANGUAGE_PAIRS[sessionPair.current].label,
+      sessionId: current.id, pairLabel: choiceLabel(sessionPair.current),
       filename: `原音片段_${new Date().toISOString().replace(/[:.]/g, '-')}.wav` });
   }
 
@@ -453,10 +460,14 @@ export default function App() {
           <label>翻譯模式<select value={translationMode} disabled={running} onChange={event => {
             const next = event.target.value as TranslationMode; setTranslationMode(next); saveTranslationMode(next);
           }}><option value="precision">精準原音翻譯</option><option value="push-to-talk">空白鍵 · 按住說話</option>
-            <option value="face-to-face">面對面對講 · 一人按一邊</option></select></label>
-          <label>翻譯語言（雙向）<select value={pair} disabled={running} onChange={event => {
-            const next = event.target.value as LanguagePair; setPair(next); pairPreference.save(next);
-          }}>{Object.entries(LANGUAGE_PAIRS).map(([value, item]) => <option value={value} key={value}>{item.label}</option>)}
+            <option value="face-to-face" disabled={auto}>面對面對講 · 一人按一邊{auto ? '（自動偵測語言時不能用）' : ''}</option></select></label>
+          <label>翻譯語言<select value={languageChoice} disabled={running} onChange={event => {
+            const next = event.target.value as LanguageChoice; setLanguageChoice(next); pairPreference.save(next);
+            if (next === AUTO_DIRECTION && translationMode === 'face-to-face') {
+              setTranslationMode('precision'); saveTranslationMode('precision');
+              setMessage('自動偵測語言無法分出兩邊各說哪一種語言，已改用精準原音翻譯。');
+            }
+          }}>{LANGUAGE_CHOICES.map(item => <option value={item.value} key={item.value}>{item.label}</option>)}
           </select></label>
           <label>本場預算上限（台幣）<input value={budget} disabled={running} inputMode="decimal" placeholder="NT$，留空不限制"
             onChange={event => { setBudget(event.target.value); saveBudget(event.target.value); }} /></label>
@@ -471,7 +482,7 @@ export default function App() {
           <p>按「開始對講」後畫面分成兩半，手機放在兩人中間，各自按住靠近自己的按鈕說話；放開後，對方那一半會顯示翻譯。也可以按一下開始、說完再按一下結束。按哪一邊就當作哪一種語言，不必等系統判斷。</p>
           <label>我這一側的語言<select value={sides.near} disabled={running} onChange={event => {
             const next = event.target.value as Language; setFaceNear(next); faceNearPreference.save(next);
-          }}>{LANGUAGE_PAIRS[pair].languages.map(language => <option value={language} key={language}>{LANGUAGE_LABELS[language]}</option>)}</select></label>
+          }}>{(pair ? LANGUAGE_PAIRS[pair].languages : []).map(language => <option value={language} key={language}>{LANGUAGE_LABELS[language]}</option>)}</select></label>
           <label className="switch"><input type="checkbox" checked={flip} onChange={event => {
             const next = event.target.checked ? 'on' : 'off'; setFaceFlip(next); faceFlipPreference.save(next);
           }} />對面那一半上下顛倒（手機平放在兩人中間時使用）</label>
@@ -491,6 +502,7 @@ export default function App() {
         : <details className="mode-help"><summary>持續收音，約 {firstText} 秒出現一段譯文，之後會依後文自動校對。<em>運作方式</em></summary>
           <p>約 {rhythm.minSeconds}–{rhythm.maxSeconds} 秒優先在停頓處分段，再等 {rhythm.lookaheadSeconds} 秒後文交給 AI。下一段會重聽前段並校對，所以最新一段的譯文可能更新；重聽的用量計入費用。
             網路或服務暫時異常會自動重試，並由下一段補翻；完全沒有聲音訊號的段落不會送出。本頁 1 小時無操作會暫停，按「繼續翻譯」恢復。電腦可按 Ctrl＋Enter 開始或停止。</p></details>}
+        {auto && <p className="source-hint">自動偵測語言：不必先知道對方說的是哪一種語言，AI 聽完會自己判斷並翻成繁體中文，譯文上方會標出判斷到的語言。只有單向，不會把中文翻成外語。</p>}
         {source === 'display' && <p className="source-hint">按開始後選擇正在播放的分頁，勾選「分享分頁音訊」。分享視窗或整個螢幕時也必須包含音訊；只傳聲音，不傳畫面。</p>}
       </div>
 
@@ -580,12 +592,12 @@ export default function App() {
           </div>
           <p className="precision-cost">{Boolean(usage.reviewRequests) && `總額已含原音翻譯 ${formatTwd(usdToTwd(usage.reviewEstimatedUsd ?? 0, displayRate))}。`}請求進行中先顯示保守估算，再依實際用量更新；失敗與重試也可能計費。費用與預算停止皆為估算，實際以 Google 帳單為準。</p>
         </details>
-        <footer>版本 2.13.4 · 翻譯文字會自動保存在此瀏覽器，按「清除紀錄」即可刪除；原音片段與用量不保存。</footer>
+        <footer>版本 2.14.0 · 翻譯文字會自動保存在此瀏覽器，按「清除紀錄」即可刪除；原音片段與用量不保存。</footer>
       </div>
     </aside>
 
     <section className="main">
-      <section className="session-bar"><div className="session-info" aria-live="polite"><strong>{LANGUAGE_PAIRS[pair].label}</strong><span>{message}</span></div>
+      <section className="session-bar"><div className="session-info" aria-live="polite"><strong>{choiceLabel(languageChoice)}</strong><span>{message}</span></div>
         {running && <span className="audio-signal"><meter min={0} max={1} value={Math.min(1, (audioLevel ?? 0) * 8)} aria-label="輸入音量" />
           {audioLevel === null ? '等待音訊' : audioLevel >= 0.008 ? '收到聲音' : '音量低／安靜'}</span>}
         <time>{time}</time></section>
@@ -622,6 +634,7 @@ export default function App() {
             <div className="translation"><div className="caption-label"><small>{item.translationFinal
               ? provisionalWindow && item.captions.some(caption => caption.id.startsWith(provisionalWindow)) ? '譯文 · 暫定，下一段會再校對' : '譯文'
               : running && item.sessionId === session.current?.id ? '譯文 · 更新中' : '譯文 · 含未完成草稿'}
+              {item.language && ` · 譯自${item.language}`}
               {item.captions.some(caption => caption.previousTranslation) && <span className="revised-tag"> · 已校正，標示處為改動</span>}</small>
               {speakAllowed && item.translation && <button className="speak-button" aria-pressed={speakingId === item.id}
                 onClick={() => toggleSpeak(item)}>{speakingId === item.id ? '■ 停止朗讀' : '朗讀'}</button>}</div>
